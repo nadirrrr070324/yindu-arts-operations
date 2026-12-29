@@ -161,6 +161,7 @@ def list_remarks(
     entity_id: str | None = Query(None),
     remark_type: str | None = Query(None),
     q: str | None = Query(None),
+    order: str = Query("asc"),
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     _user: User = Depends(get_current_user),
@@ -183,12 +184,12 @@ def list_remarks(
             )
         )
     total = query.count()
-    rows = (
-        query.order_by(RecordRemark.created_at.desc(), RecordRemark.id.desc())
-        .offset(offset)
-        .limit(limit)
-        .all()
+    ordering = (
+        (RecordRemark.created_at.desc(), RecordRemark.id.desc())
+        if str(order or "").lower() == "desc"
+        else (RecordRemark.created_at.asc(), RecordRemark.id.asc())
     )
+    rows = query.order_by(*ordering).offset(offset).limit(limit).all()
     return {
         "items": [remark_dict(r) for r in rows],
         "total": total,

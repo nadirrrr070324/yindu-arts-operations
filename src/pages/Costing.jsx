@@ -20,6 +20,7 @@ import { apiDownloadCostingsExport, apiFetchRemarksBatch, apiFetchWorkCategories
 import { exportRowsToExcel } from '../lib/excel.js'
 import { useUnsavedChanges } from '../lib/navigation.jsx'
 import { fmtDate, useStore } from '../lib/store.jsx'
+import { AddColumnButton, DynamicCellInput, DynamicColumnManagerModal, ResizableTh, useModuleColumns } from '../components/DynamicColumns.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
 import { RemarksButton, RemarksModal } from '../components/RemarksPanel.jsx'
 import {
@@ -97,6 +98,8 @@ export default function Costing({ go, initialModelNo = '' }) {
   const canWrite = can('catalogue:write')
   const canDelete = can('orders:write')
   const isOnline = backend?.status === 'online'
+  const costingCols = useModuleColumns('costings')
+  const [colModalOpen, setColModalOpen] = useState(false)
 
   useUnsavedChanges(dirty, 'Costing Calculator')
 
@@ -968,6 +971,7 @@ export default function Costing({ go, initialModelNo = '' }) {
             </select>
             <input type="date" className="inp !h-9 !w-auto !text-[12px]" value={fromDate} onChange={(e) => setFromDate(e.target.value)} />
             <input type="date" className="inp !h-9 !w-auto !text-[12px]" value={toDate} onChange={(e) => setToDate(e.target.value)} />
+            {canWrite && <AddColumnButton count={costingCols.columns.length} onClick={() => setColModalOpen(true)} />}
           </div>
         </div>
 
@@ -1027,6 +1031,11 @@ export default function Costing({ go, initialModelNo = '' }) {
                   <th scope="col">Status</th>
                   <th scope="col">Costing By</th>
                   <th scope="col">Updated</th>
+                  {costingCols.columns.map((c) => (
+                    <ResizableTh key={c.key} colKey={c.key} width={costingCols.widthOf(c.key, 140)} onResize={canWrite ? costingCols.saveWidth : undefined}>
+                      {c.label}
+                    </ResizableTh>
+                  ))}
                   <th scope="col" className="!text-right">Action</th>
                 </tr>
               </thead>
@@ -1059,6 +1068,20 @@ export default function Costing({ go, initialModelNo = '' }) {
                     </td>
                     <td className="text-[12px] text-slate-600">{c.costing_by || c.updated_by_name || '—'}</td>
                     <td className="whitespace-nowrap text-[12px] text-slate-500">{fmtDate((c.updated_at || c.created_at || '').slice(0, 10))}</td>
+                    {costingCols.columns.map((col) => (
+                      <td key={col.key}>
+                        <DynamicCellInput
+                          column={col}
+                          value={c.extra_cols?.[col.key] ?? ''}
+                          disabled={!canWrite}
+                          onSave={async (v) => {
+                            await costingCols.updateCell(c.id, col.key, v)
+                            await refreshCostings()
+                          }}
+                          onUploadImage={costingCols.uploadImage}
+                        />
+                      </td>
+                    ))}
                     <td className="!text-right">
                       <span className="inline-flex items-center gap-1.5">
                         <RemarksButton count={remarkCounts[String(c.id)] || 0} onClick={() => setRemarkTarget(c)} />
@@ -1093,6 +1116,15 @@ export default function Costing({ go, initialModelNo = '' }) {
         onClose={() => setCatManagerOpen(false)}
         tree={catTree}
         onReload={loadCategories}
+      />
+
+      <DynamicColumnManagerModal
+        open={colModalOpen}
+        title="Custom Columns · Costing History"
+        sub="Independent unlimited columns for Costing records."
+        columns={costingCols.columns}
+        onSave={costingCols.saveColumns}
+        onClose={() => setColModalOpen(false)}
       />
 
       <RemarksModal

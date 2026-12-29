@@ -1,9 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ClipboardList, Download, Loader2, PackageCheck, Pencil, Plus, RotateCcw, Search, Shirt, Trash2, Truck, X } from 'lucide-react'
-import { apiDownloadDispatchesExport, apiDownloadOrdersExport, apiFetchRemarksBatch } from '../lib/api.js'
+import { ArrowUpDown, ClipboardList, Download, GripVertical, Image as ImageIcon, Loader2, PackageCheck, Pencil, Plus, RotateCcw, Search, Shirt, Trash2, Truck, X } from 'lucide-react'
+import {
+  apiDeleteDispatch,
+  apiDownloadDispatchesExport,
+  apiDownloadOrdersExport,
+  apiFetchRecycleBin,
+  apiFetchRemarksBatch,
+  apiUpdateDispatch,
+} from '../lib/api.js'
 import { exportRowsToExcel } from '../lib/excel.js'
 import { ORDER_UNITS, dispatchedQty, fmtDate, fmtINR, orderStatus, orderUnit, todayISO, useStore } from '../lib/store.jsx'
+import { AddColumnButton, DynamicCellInput, DynamicColumnManagerModal, DynamicFormFields, ResizableTh, useModuleColumns } from '../components/DynamicColumns.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
+import OrderImageEditorModal, { getOrderPositionedImage } from '../components/OrderImageEditorModal.jsx'
+import RecycleBinPanel from '../components/RecycleBinPanel.jsx'
 import { RemarksButton, RemarksModal } from '../components/RemarksPanel.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls, statusTone } from '../components/ui.jsx'
 
@@ -43,17 +53,35 @@ function fmtQty(value, unit = 'pcs') {
 }
 
 export default function Orders({ tab, setTab, go }) {
-  const { db, backend, addOrder, updateOrder, deleteOrder, addDispatch, can, currentUser, showToast } = useStore()
+  const { db, backend, addOrder, updateOrder, deleteOrder, addDispatch, refreshOrders, can, currentUser, showToast } = useStore()
+  const writable = can('orders:write')
+  const dispatchWritable = can('dispatch:write') || writable
+  const canReadBin = can('recycle_bin:read') || writable || can('dispatch:write')
+  const orderCols = useModuleColumns('orders')
+  const dispatchCols = useModuleColumns('dispatches')
+  const [orderColModalOpen, setOrderColModalOpen] = useState(false)
+  const [dispatchColModalOpen, setDispatchColModalOpen] = useState(false)
+  const [imageEditorOrder, setImageEditorOrder] = useState(null)
+  const [headerDragKey, setHeaderDragKey] = useState('')
+  const [sortBy, setSortBy] = useState('')
+  const [sortDir, setSortDir] = useState('asc')
+  const [dispSortBy, setDispSortBy] = useState('')
+  const [dispSortDir, setDispSortDir] = useState('asc')
+  const [binCount, setBinCount] = useState(0)
+  const [editingDispatch, setEditingDispatch] = useState(null)
+  const [confirmDeleteDispatch, setConfirmDeleteDispatch] = useState(null)
+  const [dispSearch, setDispSearch] = useState('')
   const [showOrder, setShowOrder] = useState(false)
   const [editingOrderId, setEditingOrderId] = useState('')
   const [dispatchFor, setDispatchFor] = useState(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState('')
   const [remarkTarget, setRemarkTarget] = useState(null)
   const [remarkCounts, setRemarkCounts] = useState({})
+  const [dispRemarkCounts, setDispRemarkCounts] = useState({})
   const [exporting, setExporting] = useState(false)
-  const [dForm, setDForm] = useState({ orderId: '', qty: '', date: todayISO(), note: '' })
+  const [dForm, setDForm] = useState({ orderId: '', qty: '', date: todayISO(), note: '', extra_cols: {} })
   const [dError, setDError] = useState('')
-  const [oForm, setOForm] = useState(emptyOrderForm)
+  const [oForm, setOForm] = useState(() => ({ ...emptyOrderForm(), extra_cols: {} }))
   const [oError, setOError] = useState('')
   const [oModelPreview, setOModelPreview] = useState(null)
   const [submittingOrder, setSubmittingOrder] = useState(false)
@@ -64,7 +92,13 @@ export default function Orders({ tab, setTab, go }) {
   const [filterOrder, setFilterOrder] = useState('All')
   const [orderSearch, setOrderSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState('All')
-  const writable = can('orders:write')
+
+  useEffect(() => {
+    if (backend?.status !== 'online' || !canReadBin) return
+    apiFetchRecycleBin({ status: 'deleted', binScope: 'order_management', limit: 1 })
+      .then((res) => setBinCount(res?.stats?.deleted_count ?? 0))
+      .catch(() => {})
+  }, [backend?.status, canReadBin])
 
   const enriched = useMemo(
     () =>
@@ -90,21 +124,87 @@ export default function Orders({ tab, setTab, go }) {
 
   const filteredOrders = useMemo(() => {
     const q = orderSearch.trim().toLowerCase()
-    return enriched.filter((o) => {
+    const base = enriched.filter((o) => {
       if (statusFilter !== 'All' && o.status !== statusFilter) return false
-      if (q && !`${o.id} ${o.modelNo} ${o.item || ''} ${o.customer || ''} ${o.location || ''} ${o.notes || ''} ${o.unit}`.toLowerCase().includes(q)) {
-        return false
+      if (q) {
+        const extraStr = Object.values(o.extra_cols || {}).join(' ')
+        if (!`${o.id} ${o.modelNo} ${o.item || ''} ${o.customer || ''} ${o.location || ''} ${o.notes || ''} ${o.remarks || ''} ${o.unit} ${extraStr}`.toLowerCase().includes(q)) {
+          return false
+        }
       }
       return true
     })
-  }, [enriched, orderSearch, statusFilter])
+    if (!sortBy) return base
+    const mult = sortDir === 'desc' ? -1 : 1
+    return [...base].sort((a, b) => {
+      const va = sortBy.startsWith('ext:') ? (a.extra_cols?.[sortBy.slice(4)] ?? '') : (a[sortBy] ?? '')
+      const vb = sortBy.startsWith('ext:') ? (b.extra_cols?.[sortBy.slice(4)] ?? '') : (b[sortBy] ?? '')
+      const na = Number(va)
+      const nb = Number(vb)
+      if (va !== '' && vb !== '' && Number.isFinite(na) && Number.isFinite(nb)) return (na - nb) * mult
+      return String(va).localeCompare(String(vb)) * mult
+    })
+  }, [enriched, orderSearch, statusFilter, sortBy, sortDir])
+
+  const baseOrderCols = useMemo(
+    () => [
+      { key: 'order_code', label: 'Order', builtin: true },
+      { key: 'image', label: 'Model Image', builtin: true },
+      { key: 'model_no', label: 'Model', builtin: true },
+      { key: 'customer', label: 'Customer', builtin: true },
+      { key: 'order_date', label: 'Dates', builtin: true },
+      { key: 'required_qty', label: 'Required', builtin: true },
+      { key: 'dispatched_qty', label: 'Dispatched', builtin: true },
+      { key: 'pending_qty', label: 'Pending', builtin: true },
+      { key: 'progress', label: 'Progress', builtin: true },
+      { key: 'status', label: 'Status', builtin: true },
+      ...orderCols.columns.map((c) => ({ ...c, builtin: false })),
+    ],
+    [orderCols.columns],
+  )
+
+  const orderedOrderCols = useMemo(() => {
+    const order = orderCols.columnOrder || []
+    if (!order.length) return baseOrderCols
+    const pos = new Map(order.map((k, i) => [k, i]))
+    return [...baseOrderCols].sort((a, b) => (pos.has(a.key) ? pos.get(a.key) : 999) - (pos.has(b.key) ? pos.get(b.key) : 999))
+  }, [baseOrderCols, orderCols.columnOrder])
+
+  const handleReorderOrderCol = (fromKey, toKey) => {
+    if (!fromKey || !toKey || fromKey === toKey) return
+    const keys = orderedOrderCols.map((c) => c.key)
+    const fi = keys.indexOf(fromKey)
+    const ti = keys.indexOf(toKey)
+    if (fi < 0 || ti < 0) return
+    const [moved] = keys.splice(fi, 1)
+    keys.splice(ti, 0, moved)
+    orderCols.saveOrder(keys)
+  }
+
+  const toggleOrderSort = (key) => {
+    if (sortBy === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    else { setSortBy(key); setSortDir('asc') }
+  }
+
+  const toggleDispSort = (key) => {
+    if (dispSortBy === key) setDispSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    else { setDispSortBy(key); setDispSortDir('asc') }
+  }
 
   useEffect(() => {
-    if (backend?.status !== 'online' || !db.orders.length) return
-    apiFetchRemarksBatch('order', db.orders.map((o) => o.id))
-      .then((b) => setRemarkCounts(b.counts || {}))
-      .catch(() => {})
-  }, [backend?.status, db.orders])
+    if (backend?.status !== 'online') return
+    if (db.orders.length) {
+      apiFetchRemarksBatch('order', db.orders.map((o) => o.id))
+        .then((b) => setRemarkCounts(b.counts || {}))
+        .catch(() => {})
+    }
+    const dispIds = db.dispatches.map((d) => d.apiId).filter(Boolean)
+    if (dispIds.length) {
+      apiFetchRemarksBatch('dispatch', dispIds)
+        .then((b) => setDispRemarkCounts(b.counts || {}))
+        .catch(() => {})
+    }
+  }, [backend?.status, db.orders, db.dispatches])
 
   const totals = useMemo(
     () => ({
@@ -123,7 +223,7 @@ export default function Orders({ tab, setTab, go }) {
 
   const openCreateOrder = () => {
     setEditingOrderId('')
-    setOForm(emptyOrderForm())
+    setOForm({ ...emptyOrderForm(), extra_cols: {} })
     setOError('')
     setOModelPreview(null)
     autoFilledItemRef.current = ''
@@ -144,6 +244,7 @@ export default function Orders({ tab, setTab, go }) {
       dispatchDate: order.dispatchDate || '',
       deliveryDate: order.deliveryDate || '',
       notes: order.notes || '',
+      extra_cols: { ...(order.extra_cols || {}) },
     })
     setOError('')
     setOModelPreview(order.model ? { model: order.model } : null)
@@ -160,7 +261,7 @@ export default function Orders({ tab, setTab, go }) {
 
   const openDispatch = (orderId = '') => {
     const o = enriched.find((x) => x.id === orderId)
-    setDForm({ orderId, qty: '', date: todayISO(), note: '' })
+    setDForm({ orderId, qty: '', date: todayISO(), note: '', extra_cols: {} })
     setDError('')
     setDispatchFor(o ? orderId : '')
   }
@@ -181,7 +282,7 @@ export default function Orders({ tab, setTab, go }) {
     setSubmittingDispatch(true)
     setDError('')
     try {
-      const err = await addDispatch(dForm.orderId, qtyVal, dForm.date || todayISO(), dForm.note)
+      const err = await addDispatch(dForm.orderId, qtyVal, dForm.date || todayISO(), dForm.note, dForm.extra_cols || {})
       if (err) setDError(err)
       else setDispatchFor(null)
     } finally {
@@ -227,7 +328,7 @@ export default function Orders({ tab, setTab, go }) {
       }
       setShowOrder(false)
       setEditingOrderId('')
-      setOForm(emptyOrderForm())
+      setOForm({ ...emptyOrderForm(), extra_cols: {} })
       setOModelPreview(null)
       autoFilledItemRef.current = ''
     } catch (err) {
@@ -242,14 +343,28 @@ export default function Orders({ tab, setTab, go }) {
 
   const activeDispatchOrder = enriched.find((o) => o.id === dForm.orderId)
 
-  const dispatchRows = useMemo(
-    () =>
-      db.dispatches
-        .filter((d) => filterOrder === 'All' || d.orderId === filterOrder)
-        .map((d) => ({ ...d, order: db.orders.find((o) => o.id === d.orderId) }))
-        .sort((a, b) => (b.date || '').localeCompare(a.date || '')),
-    [db, filterOrder],
-  )
+  const dispatchRows = useMemo(() => {
+    const q = dispSearch.trim().toLowerCase()
+    const base = db.dispatches
+      .filter((d) => filterOrder === 'All' || d.orderId === filterOrder)
+      .map((d) => ({ ...d, order: db.orders.find((o) => o.id === d.orderId) }))
+      .filter((d) => {
+        if (!q) return true
+        const extraStr = Object.values(d.extra_cols || {}).join(' ')
+        return `${d.id} ${d.orderId} ${d.order?.modelNo || ''} ${d.order?.item || ''} ${d.by || ''} ${d.note || ''} ${extraStr}`.toLowerCase().includes(q)
+      })
+      .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+    if (!dispSortBy) return base
+    const mult = dispSortDir === 'desc' ? -1 : 1
+    return [...base].sort((a, b) => {
+      const va = dispSortBy.startsWith('ext:') ? (a.extra_cols?.[dispSortBy.slice(4)] ?? '') : (a[dispSortBy] ?? '')
+      const vb = dispSortBy.startsWith('ext:') ? (b.extra_cols?.[dispSortBy.slice(4)] ?? '') : (b[dispSortBy] ?? '')
+      const na = Number(va)
+      const nb = Number(vb)
+      if (va !== '' && vb !== '' && Number.isFinite(na) && Number.isFinite(nb)) return (na - nb) * mult
+      return String(va).localeCompare(String(vb)) * mult
+    })
+  }, [db, filterOrder, dispSearch, dispSortBy, dispSortDir])
 
   const exportFiltered = async () => {
     if (exporting) return
@@ -318,7 +433,13 @@ export default function Orders({ tab, setTab, go }) {
             <button type="button" className={btnGhost} onClick={exportFiltered}>
               <Download size={14} /> Export {tab === 'dispatch' ? 'Dispatches' : 'Filtered'}
             </button>
-            {writable && (
+            {tab === 'orders' && writable && (
+              <AddColumnButton count={orderCols.columns.length} onClick={() => setOrderColModalOpen(true)} />
+            )}
+            {tab === 'dispatch' && dispatchWritable && (
+              <AddColumnButton count={dispatchCols.columns.length} onClick={() => setDispatchColModalOpen(true)} />
+            )}
+            {dispatchWritable && (
               <button type="button" className={btnGhost} onClick={() => openDispatch('')}>
                 <Truck size={14} /> Record dispatch
               </button>
@@ -335,7 +456,7 @@ export default function Orders({ tab, setTab, go }) {
       <div className="mb-6 flex w-full flex-wrap items-center gap-1 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm sm:inline-flex sm:w-auto" role="tablist" aria-label="Orders or dispatch">
         {[
           ['orders', `Orders (${enriched.length})`, Shirt],
-          ['dispatch', `Client Dispatches (${db.dispatches.length})`, Truck],
+          ['dispatch', `Order Dispatches (${db.dispatches.length})`, Truck],
         ].map(([k, label, Icon]) => (
           <button
             key={k}
@@ -352,6 +473,24 @@ export default function Orders({ tab, setTab, go }) {
             <Icon size={14} /> {label}
           </button>
         ))}
+        {canReadBin && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'recycle'}
+            onClick={() => setTab('recycle')}
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[12px] font-semibold transition ${
+              tab === 'recycle' ? 'bg-rose-600 text-white shadow-sm' : 'text-slate-600 hover:text-rose-700'
+            }`}
+          >
+            <Trash2 size={14} /> Order Management Recycle Bin
+            {binCount > 0 && (
+              <span className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${tab === 'recycle' ? 'bg-white/25 text-white' : 'bg-rose-100 text-rose-700'}`}>
+                {binCount}
+              </span>
+            )}
+          </button>
+        )}
         <button
           type="button"
           onClick={() => go('order-tracing')}
@@ -389,7 +528,14 @@ export default function Orders({ tab, setTab, go }) {
         <StatCard label="Completed orders" value={`${totals.completed} / ${enriched.length}`} hint={currentUser ? `Signed in as ${currentUser.name}` : ''} icon={PackageCheck} accent="blue" index={4} />
       </section>
 
-      {tab === 'orders' ? (
+      {tab === 'recycle' ? (
+        <RecycleBinPanel
+          binScope="order_management"
+          title="Order Management Recycle Bin"
+          onCountChange={setBinCount}
+          onRestored={() => refreshOrders()}
+        />
+      ) : tab === 'orders' ? (
         enriched.length ? (
           <section className="panel overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 sm:px-6">
@@ -522,77 +668,181 @@ export default function Orders({ tab, setTab, go }) {
                   })}
                 </div>
                 <div className="table-wrapper hidden md:block" tabIndex={0} role="region" aria-label="Production orders table">
-                <table className="tbl min-w-[960px]">
+                <table className="tbl min-w-[1040px]">
                   <thead>
                     <tr>
-                      <th scope="col">Order</th>
-                      <th scope="col">Model</th>
-                      <th scope="col">Customer</th>
-                      <th scope="col">Dates</th>
-                      <th scope="col">Required</th>
-                      <th scope="col">Dispatched</th>
-                      <th scope="col">Pending</th>
-                      <th scope="col" className="min-w-[140px]">Progress</th>
-                      <th scope="col">Status</th>
+                      {orderedOrderCols.map((col) => (
+                        <ResizableTh
+                          key={col.key}
+                          colKey={col.key}
+                          width={orderCols.widthOf(col.key, col.key === 'image' ? 105 : col.key === 'progress' ? 140 : 135)}
+                          onResize={writable ? orderCols.saveWidth : undefined}
+                          draggable={writable}
+                          onDragStart={() => setHeaderDragKey(col.key)}
+                          onDragOver={(e) => { if (writable) e.preventDefault() }}
+                          onDrop={() => {
+                            if (headerDragKey && headerDragKey !== col.key) handleReorderOrderCol(headerDragKey, col.key)
+                            setHeaderDragKey('')
+                          }}
+                        >
+                          <div className="flex items-center gap-1">
+                            {writable && <GripVertical size={11} className="shrink-0 text-slate-300" />}
+                            {col.key !== 'image' && col.key !== 'progress' ? (
+                              <button
+                                type="button"
+                                onClick={() => toggleOrderSort(col.builtin ? col.key : `ext:${col.key}`)}
+                                className="inline-flex items-center gap-1 truncate hover:text-orange-700"
+                              >
+                                <span className="truncate">{col.label}</span>
+                                <ArrowUpDown size={11} className={sortBy === (col.builtin ? col.key : `ext:${col.key}`) ? 'shrink-0 text-orange-600' : 'shrink-0 text-slate-400'} />
+                              </button>
+                            ) : (
+                              <span className="truncate">{col.label}</span>
+                            )}
+                          </div>
+                        </ResizableTh>
+                      ))}
                       <th scope="col" className="sticky right-0 z-10 bg-slate-50 !text-right shadow-[-8px_0_12px_-10px_rgba(15,23,42,0.12)]">Action</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filteredOrders.map((o) => {
                       const pct = o.requiredQty ? Math.round((o.done / o.requiredQty) * 100) : 0
+                      const posImg = getOrderPositionedImage(o)
+                      const justifyCls = posImg.alignH === 'left' ? 'justify-start' : posImg.alignH === 'right' ? 'justify-end' : 'justify-center'
+                      const itemsCls = posImg.alignV === 'top' ? 'items-start' : posImg.alignV === 'bottom' ? 'items-end' : 'items-center'
                       return (
                         <tr key={o.id} className="group">
-                          <td>
-                            <span className="font-mono text-[11.5px] font-bold text-orange-600">{o.id}</span>
-                            {o.notes && <span className="mt-0.5 block max-w-[160px] truncate text-[11px] text-slate-500">{o.notes}</span>}
-                          </td>
-                          <td>
-                            <div className="flex items-center gap-3">
-                              {o.model ? (
-                                <img src={o.model.photos[0]} alt="" className="h-11 w-14 rounded-lg bg-slate-50 object-contain p-0.5 ring-1 ring-slate-200" />
-                              ) : (
-                                <span className="flex h-10 w-14 items-center justify-center rounded-lg bg-slate-100 font-mono text-[9px] text-slate-500">
-                                  no photo
-                                </span>
-                              )}
-                              <span>
-                                <span className="block font-mono text-[11.5px] font-bold text-slate-900">{o.modelNo}</span>
-                                <span className="block max-w-[180px] truncate text-[11.5px] text-slate-600">{o.item}</span>
-                              </span>
-                            </div>
-                          </td>
-                          <td>
-                            <div className="whitespace-nowrap text-[12.5px] font-semibold text-slate-900">{o.customer || '—'}</div>
-                            {o.location && <div className="text-[11px] text-slate-500">{o.location}</div>}
-                          </td>
-                          <td className="whitespace-nowrap text-[12px] text-slate-600">
-                            <div>{fmtDate(o.orderDate)}</div>
-                            <div className={`text-[10.5px] ${o.deliveryDate ? 'text-slate-500' : 'text-amber-700'}`}>
-                              {o.deliveryDate ? `Due ${fmtDate(o.deliveryDate)}` : 'Delivery TBD'}
-                            </div>
-                          </td>
-                          <td className="whitespace-nowrap font-mono text-[12px] font-medium tabular-nums">{fmtQty(o.requiredQty, o.unit)}</td>
-                          <td className="whitespace-nowrap font-mono text-[12px] font-bold text-emerald-600 tabular-nums">{fmtQty(o.done, o.unit)}</td>
-                          <td className="whitespace-nowrap font-mono text-[12px] font-bold text-amber-700 tabular-nums">{fmtQty(o.pending, o.unit)}</td>
-                          <td>
-                            <div className="flex items-center gap-2">
-                              <div className="h-2 w-[90px] overflow-hidden rounded-full bg-slate-200">
-                                <div
-                                  className={`h-full rounded-full transition-all duration-300 ${o.status === 'Completed' ? 'bg-emerald-500' : 'bg-orange-500'}`}
-                                  style={{ width: `${Math.min(100, pct)}%` }}
+                          {orderedOrderCols.map((col) => {
+                            if (col.key === 'order_code') {
+                              return (
+                                <td key={col.key}>
+                                  <span className="font-mono text-[11.5px] font-bold text-orange-600">{o.id}</span>
+                                  {o.notes && <span className="mt-0.5 block max-w-[160px] truncate text-[11px] text-slate-500">{o.notes}</span>}
+                                </td>
+                              )
+                            }
+                            if (col.key === 'image') {
+                              return (
+                                <td key={col.key}>
+                                  <div className={`flex min-h-[52px] ${justifyCls} ${itemsCls}`}>
+                                    {posImg.url ? (
+                                      <button
+                                        type="button"
+                                        title={writable ? 'Click to position, resize, align, or reorder order images' : 'Preview image'}
+                                        onClick={() => writable && setImageEditorOrder(o)}
+                                        className="relative overflow-hidden rounded-lg bg-slate-50 ring-1 ring-slate-200 transition hover:ring-orange-400"
+                                        style={{
+                                          width: `${Math.min(180, posImg.widthPx)}px`,
+                                          height: `${Math.min(140, posImg.heightPx)}px`,
+                                          transform: `translate(${posImg.offsetX}px, ${posImg.offsetY}px)`,
+                                        }}
+                                      >
+                                        <img src={posImg.url} alt="" className="h-full w-full object-contain" />
+                                        {posImg.all.length > 1 && (
+                                          <span className="absolute bottom-0.5 right-0.5 rounded bg-slate-900/75 px-1 font-mono text-[9px] font-bold text-white">
+                                            +{posImg.all.length - 1}
+                                          </span>
+                                        )}
+                                      </button>
+                                    ) : writable ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => setImageEditorOrder(o)}
+                                        className="inline-flex h-10 items-center gap-1 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2 text-[10px] font-semibold text-slate-500 hover:border-orange-400 hover:text-orange-600"
+                                      >
+                                        <ImageIcon size={12} /> Position
+                                      </button>
+                                    ) : (
+                                      <span className="text-[10px] text-slate-400">—</span>
+                                    )}
+                                  </div>
+                                </td>
+                              )
+                            }
+                            if (col.key === 'model_no') {
+                              return (
+                                <td key={col.key}>
+                                  <span className="block font-mono text-[11.5px] font-bold text-slate-900">{o.modelNo}</span>
+                                  <span className="block max-w-[180px] truncate text-[11.5px] text-slate-600">{o.item}</span>
+                                </td>
+                              )
+                            }
+                            if (col.key === 'customer') {
+                              return (
+                                <td key={col.key}>
+                                  <div className="whitespace-nowrap text-[12.5px] font-semibold text-slate-900">{o.customer || '—'}</div>
+                                  {o.location && <div className="text-[11px] text-slate-500">{o.location}</div>}
+                                </td>
+                              )
+                            }
+                            if (col.key === 'order_date') {
+                              return (
+                                <td key={col.key} className="whitespace-nowrap text-[12px] text-slate-600">
+                                  <div>{fmtDate(o.orderDate)}</div>
+                                  <div className={`text-[10.5px] ${o.deliveryDate ? 'text-slate-500' : 'text-amber-700'}`}>
+                                    {o.deliveryDate ? `Due ${fmtDate(o.deliveryDate)}` : 'Delivery TBD'}
+                                  </div>
+                                </td>
+                              )
+                            }
+                            if (col.key === 'required_qty') {
+                              return <td key={col.key} className="whitespace-nowrap font-mono text-[12px] font-medium tabular-nums">{fmtQty(o.requiredQty, o.unit)}</td>
+                            }
+                            if (col.key === 'dispatched_qty') {
+                              return <td key={col.key} className="whitespace-nowrap font-mono text-[12px] font-bold text-emerald-600 tabular-nums">{fmtQty(o.done, o.unit)}</td>
+                            }
+                            if (col.key === 'pending_qty') {
+                              return <td key={col.key} className="whitespace-nowrap font-mono text-[12px] font-bold text-amber-700 tabular-nums">{fmtQty(o.pending, o.unit)}</td>
+                            }
+                            if (col.key === 'progress') {
+                              return (
+                                <td key={col.key}>
+                                  <div className="flex items-center gap-2">
+                                    <div className="h-2 w-[90px] overflow-hidden rounded-full bg-slate-200">
+                                      <div
+                                        className={`h-full rounded-full transition-all duration-300 ${o.status === 'Completed' ? 'bg-emerald-500' : 'bg-orange-500'}`}
+                                        style={{ width: `${Math.min(100, pct)}%` }}
+                                      />
+                                    </div>
+                                    <span className="font-mono text-[11px] font-bold text-slate-600 tabular-nums">{pct}%</span>
+                                  </div>
+                                </td>
+                              )
+                            }
+                            if (col.key === 'status') {
+                              return (
+                                <td key={col.key}>
+                                  <Badge tone={statusTone(o.status)} dot>
+                                    {o.status}
+                                  </Badge>
+                                </td>
+                              )
+                            }
+                            // Custom column
+                            return (
+                              <td key={col.key}>
+                                <DynamicCellInput
+                                  column={col}
+                                  value={o.extra_cols?.[col.key] ?? ''}
+                                  disabled={!writable}
+                                  onSave={async (v) => {
+                                    await orderCols.updateCell(o.apiId || o.id, col.key, v)
+                                    await refreshOrders()
+                                  }}
+                                  onUploadImage={orderCols.uploadImage}
                                 />
-                              </div>
-                              <span className="font-mono text-[11px] font-bold text-slate-600 tabular-nums">{pct}%</span>
-                            </div>
-                          </td>
-                          <td>
-                            <Badge tone={statusTone(o.status)} dot>
-                              {o.status}
-                            </Badge>
-                          </td>
+                              </td>
+                            )
+                          })}
                           <td className="sticky right-0 bg-white shadow-[-8px_0_12px_-10px_rgba(15,23,42,0.12)] group-hover:bg-slate-50">
                             <div className="flex justify-end gap-1.5">
-                              <RemarksButton count={remarkCounts[String(o.id)] || 0} onClick={() => setRemarkTarget(o)} />
+                              {writable && (
+                                <button type="button" className={btnSmall} title="Position, align, resize & reorder order images" onClick={() => setImageEditorOrder(o)}>
+                                  <ImageIcon size={12} />
+                                </button>
+                              )}
+                              <RemarksButton count={remarkCounts[String(o.id)] || 0} onClick={() => setRemarkTarget({ entityType: 'order', entityId: o.id, label: `${o.id} · ${o.modelNo}` })} />
                               {writable && (
                                 <button
                                   type="button"
@@ -673,22 +923,37 @@ export default function Orders({ tab, setTab, go }) {
         <section className="panel overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-3 px-5 pb-4 pt-5 sm:px-6">
             <div>
-              <h2 className="font-display text-[19px] text-slate-900">Material dispatches</h2>
-              <p className="mt-0.5 text-[12px] text-slate-500">Every dispatch updates its order’s dispatched quantity immediately.</p>
+              <h2 className="font-display text-[19px] text-slate-900">Order Dispatch Register</h2>
+              <p className="mt-0.5 text-[12px] text-slate-500">Independent custom columns for dispatch tracking. Every dispatch updates its order’s sent quantity immediately.</p>
             </div>
-            <select
-              className="inp w-full sm:!w-[230px]"
-              value={filterOrder}
-              onChange={(e) => setFilterOrder(e.target.value)}
-              aria-label="Filter dispatches by order"
-            >
-              <option value="All">All orders</option>
-              {db.orders.map((o) => (
-                <option key={o.id} value={o.id}>
-                  {o.id} · {o.modelNo}
-                </option>
-              ))}
-            </select>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  className="inp !h-9 !w-48 !pl-8 !text-[12px]"
+                  value={dispSearch}
+                  onChange={(e) => setDispSearch(e.target.value)}
+                  placeholder="Search dispatches…"
+                />
+              </div>
+              <select
+                className="inp w-full sm:!w-[210px]"
+                value={filterOrder}
+                onChange={(e) => setFilterOrder(e.target.value)}
+                aria-label="Filter dispatches by order"
+              >
+                <option value="All">All orders</option>
+                {db.orders.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.id} · {o.modelNo}
+                  </option>
+                ))}
+              </select>
+              {dispatchWritable && (
+                <AddColumnButton count={dispatchCols.columns.length} onClick={() => setDispatchColModalOpen(true)} />
+              )}
+            </div>
           </div>
           {dispatchRows.length ? (
             <>
@@ -711,15 +976,37 @@ export default function Orders({ tab, setTab, go }) {
                 ))}
               </div>
               <div className="table-wrapper hidden border-t border-slate-200 md:block" tabIndex={0} role="region" aria-label="Material dispatches table">
-              <table className="tbl min-w-[760px]">
+              <table className="tbl min-w-[920px]">
                 <thead>
                   <tr>
-                    <th scope="col">Dispatch date</th>
+                    <th scope="col">
+                      <button type="button" onClick={() => toggleDispSort('date')} className="inline-flex items-center gap-1 hover:text-orange-700">
+                        Dispatch date <ArrowUpDown size={11} />
+                      </button>
+                    </th>
                     <th scope="col">Order</th>
                     <th scope="col">Model</th>
-                    <th scope="col">Qty dispatched</th>
+                    <th scope="col">
+                      <button type="button" onClick={() => toggleDispSort('qty')} className="inline-flex items-center gap-1 hover:text-orange-700">
+                        Qty dispatched <ArrowUpDown size={11} />
+                      </button>
+                    </th>
                     <th scope="col">Recorded by</th>
-                    <th scope="col">Note</th>
+                    <th scope="col">Note / Remarks</th>
+                    {dispatchCols.columns.map((c) => (
+                      <ResizableTh
+                        key={c.key}
+                        colKey={c.key}
+                        width={dispatchCols.widthOf(c.key, 145)}
+                        onResize={dispatchWritable ? dispatchCols.saveWidth : undefined}
+                      >
+                        <button type="button" onClick={() => toggleDispSort(`ext:${c.key}`)} className="inline-flex items-center gap-1 hover:text-orange-700">
+                          <span>{c.label}</span>
+                          <ArrowUpDown size={11} className={dispSortBy === `ext:${c.key}` ? 'text-orange-600' : 'text-slate-400'} />
+                        </button>
+                      </ResizableTh>
+                    ))}
+                    <th scope="col" className="!text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -738,6 +1025,40 @@ export default function Orders({ tab, setTab, go }) {
                       </td>
                       <td className="font-medium text-slate-800">{d.by || '—'}</td>
                       <td className="max-w-[240px] truncate text-slate-600">{d.note || '—'}</td>
+                      {dispatchCols.columns.map((c) => (
+                        <td key={c.key}>
+                          <DynamicCellInput
+                            column={c}
+                            value={d.extra_cols?.[c.key] ?? ''}
+                            disabled={!dispatchWritable}
+                            onSave={async (v) => {
+                              await dispatchCols.updateCell(d.apiId || d.id, c.key, v)
+                              await refreshOrders()
+                            }}
+                            onUploadImage={dispatchCols.uploadImage}
+                          />
+                        </td>
+                      ))}
+                      <td className="!text-right">
+                        <span className="inline-flex items-center gap-1">
+                          {d.apiId && (
+                            <RemarksButton
+                              count={dispRemarkCounts[String(d.apiId)] || 0}
+                              onClick={() => setRemarkTarget({ entityType: 'dispatch', entityId: d.apiId, label: `${d.id} · ${d.orderId}` })}
+                            />
+                          )}
+                          {dispatchWritable && d.apiId && (
+                            <>
+                              <button type="button" className={btnSmall} onClick={() => setEditingDispatch({ id: d.apiId, code: d.id, qty: String(d.qty), date: d.date || todayISO(), note: d.note || '', extra_cols: { ...(d.extra_cols || {}) } })}>
+                                <Pencil size={11} />
+                              </button>
+                              <button type="button" className={`${btnSmall} hover:!border-rose-300 hover:!bg-rose-50 hover:!text-rose-700`} onClick={() => setConfirmDeleteDispatch(d)}>
+                                <Trash2 size={11} />
+                              </button>
+                            </>
+                          )}
+                        </span>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -911,6 +1232,12 @@ export default function Orders({ tab, setTab, go }) {
             <Field label="Remarks / Notes" hint="Saved to historical remarks trail without overwriting previous notes.">
               <input className={inputCls} value={oForm.notes} onChange={(e) => setOForm((p) => ({ ...p, notes: e.target.value }))} placeholder="Enter order remarks…" />
             </Field>
+            <DynamicFormFields
+              columns={orderCols.columns}
+              values={oForm.extra_cols || {}}
+              onChange={(k, v) => setOForm((p) => ({ ...p, extra_cols: { ...(p.extra_cols || {}), [k]: v } }))}
+              onUploadImage={orderCols.uploadImage}
+            />
             {oError && (
               <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[12px] font-medium text-rose-700 sm:col-span-2">
                 {oError}
@@ -1007,6 +1334,12 @@ export default function Orders({ tab, setTab, go }) {
             <Field label="Remarks / Note (courier, vehicle, carton…)" className="sm:col-span-2">
               <input className={inputCls} value={dForm.note} onChange={(e) => setDForm({ ...dForm, note: e.target.value })} />
             </Field>
+            <DynamicFormFields
+              columns={dispatchCols.columns}
+              values={dForm.extra_cols || {}}
+              onChange={(k, v) => setDForm((p) => ({ ...p, extra_cols: { ...(p.extra_cols || {}), [k]: v } }))}
+              onUploadImage={dispatchCols.uploadImage}
+            />
             {dError && (
               <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[12px] font-medium text-rose-700 sm:col-span-2">
                 {dError}
@@ -1030,24 +1363,115 @@ export default function Orders({ tab, setTab, go }) {
         onClose={() => {
           const prev = remarkTarget
           setRemarkTarget(null)
-          if (prev?.id) {
-            apiFetchRemarksBatch('order', [prev.id]).then((b) => setRemarkCounts((p) => ({ ...p, ...(b.counts || {}) }))).catch(() => {})
+          if (prev?.entityType === 'order' && prev.entityId) {
+            apiFetchRemarksBatch('order', [prev.entityId]).then((b) => setRemarkCounts((p) => ({ ...p, ...(b.counts || {}) }))).catch(() => {})
+          }
+          if (prev?.entityType === 'dispatch' && prev.entityId) {
+            apiFetchRemarksBatch('dispatch', [prev.entityId]).then((b) => setDispRemarkCounts((p) => ({ ...p, ...(b.counts || {}) }))).catch(() => {})
           }
         }}
-        entityType="order"
-        entityId={remarkTarget?.id}
-        entityLabel={remarkTarget ? `${remarkTarget.id} · ${remarkTarget.modelNo}` : ''}
-        defaultType="update"
+        entityType={remarkTarget?.entityType || 'order'}
+        entityId={remarkTarget?.entityId}
+        entityLabel={remarkTarget?.label || ''}
+        defaultType={remarkTarget?.entityType === 'dispatch' ? 'dispatch' : 'update'}
         allowedTypes={['general', 'update', 'follow_up', 'dispatch']}
-        title={remarkTarget ? `Order Remarks · ${remarkTarget.id}` : ''}
+        title={remarkTarget ? `Remarks · ${remarkTarget.label || remarkTarget.entityId}` : ''}
       />
+
+      <DynamicColumnManagerModal
+        open={orderColModalOpen}
+        title="Custom Columns · Order Management"
+        sub="Independent unlimited columns for Order Management (separate from Order Dispatch & Order Tracing). Drag chips below to reposition the Model Image column too."
+        columns={orderCols.columns}
+        allTableColumns={orderedOrderCols.map((c) => ({ key: c.key, label: c.label }))}
+        onSave={orderCols.saveColumns}
+        onSaveOrder={orderCols.saveOrder}
+        onClose={() => setOrderColModalOpen(false)}
+      />
+
+      <DynamicColumnManagerModal
+        open={dispatchColModalOpen}
+        title="Custom Columns · Order Dispatch"
+        sub="Independent unlimited columns for Order Dispatch (separate from Order Management & Order Tracing)."
+        columns={dispatchCols.columns}
+        onSave={dispatchCols.saveColumns}
+        onClose={() => setDispatchColModalOpen(false)}
+      />
+
+      {imageEditorOrder && (
+        <OrderImageEditorModal
+          order={imageEditorOrder}
+          onSaved={() => refreshOrders()}
+          onMovedToBin={() => setBinCount((c) => c + 1)}
+          onClose={() => setImageEditorOrder(null)}
+        />
+      )}
+
+      {editingDispatch && (
+        <Modal title={`Edit Dispatch · ${editingDispatch.code}`} onClose={() => setEditingDispatch(null)}>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault()
+              await apiUpdateDispatch(editingDispatch.id, {
+                qty: Number(editingDispatch.qty),
+                dispatch_date: editingDispatch.date,
+                note: editingDispatch.note,
+                extra_cols: editingDispatch.extra_cols,
+              })
+              await refreshOrders()
+              setEditingDispatch(null)
+              showToast('Dispatch record updated')
+            }}
+            className="grid gap-3.5 sm:grid-cols-2"
+          >
+            <Field label="Quantity *">
+              <input required type="number" step="any" min="0.01" className={`${inputCls} font-mono`} value={editingDispatch.qty} onChange={(e) => setEditingDispatch({ ...editingDispatch, qty: e.target.value })} />
+            </Field>
+            <Field label="Dispatch Date *">
+              <input required type="date" className={inputCls} value={editingDispatch.date} onChange={(e) => setEditingDispatch({ ...editingDispatch, date: e.target.value })} />
+            </Field>
+            <Field label="Note / Remarks" className="sm:col-span-2">
+              <input className={inputCls} value={editingDispatch.note} onChange={(e) => setEditingDispatch({ ...editingDispatch, note: e.target.value })} />
+            </Field>
+            <DynamicFormFields
+              columns={dispatchCols.columns}
+              values={editingDispatch.extra_cols || {}}
+              onChange={(k, v) => setEditingDispatch((p) => ({ ...p, extra_cols: { ...(p.extra_cols || {}), [k]: v } }))}
+              onUploadImage={dispatchCols.uploadImage}
+            />
+            <div className="sm:col-span-2 flex justify-end gap-2 border-t border-slate-200 pt-3">
+              <button type="button" className={btnGhost} onClick={() => setEditingDispatch(null)}>Cancel</button>
+              <button type="submit" className={btnPrimary}>Save Dispatch</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {confirmDeleteDispatch && (
+        <ConfirmDialog
+          title={`Move dispatch ${confirmDeleteDispatch.id} to Recycle Bin?`}
+          message={`Move this dispatch record for ${confirmDeleteDispatch.orderId} to the Order Management Recycle Bin? You can restore it within 30 days.`}
+          confirmLabel="Move to Recycle Bin"
+          onConfirm={async () => {
+            await apiDeleteDispatch(confirmDeleteDispatch.apiId)
+            setConfirmDeleteDispatch(null)
+            setBinCount((c) => c + 1)
+            await refreshOrders()
+            showToast('Dispatch moved to Order Management Recycle Bin')
+          }}
+          onClose={() => setConfirmDeleteDispatch(null)}
+        />
+      )}
 
       {confirmDeleteId && (
         <ConfirmDialog
           title={`Move order ${confirmDeleteId} to Recycle Bin?`}
-          message={`Move order ${confirmDeleteId} and its dispatch records to Recently Deleted? You can restore them within 30 days.`}
+          message={`Move order ${confirmDeleteId} and its dispatch records to the Order Management Recycle Bin? You can restore them within 30 days.`}
           confirmLabel="Move to Recycle Bin"
-          onConfirm={() => deleteOrder(confirmDeleteId)}
+          onConfirm={async () => {
+            await deleteOrder(confirmDeleteId)
+            setBinCount((c) => c + 1)
+          }}
           onClose={() => setConfirmDeleteId('')}
         />
       )}

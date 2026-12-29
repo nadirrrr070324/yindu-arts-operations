@@ -1,18 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, Columns3, Download, History, ImagePlus, Loader2, Pencil, Plus, RotateCcw, Save, Search, Trash2, Upload } from 'lucide-react'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpDown, Columns3, Download, History, ImagePlus, Loader2, Pencil, Plus, RotateCcw, Save, Search, Trash2, Upload } from 'lucide-react'
 import {
   apiCreateSample,
   apiDeleteSample,
+  apiDeleteSampleExtraImage,
   apiDownloadSamplesExport,
+  apiFetchRecycleBin,
   apiFetchRemarksBatch,
   apiFetchSamples,
-  apiSaveCustomFields,
+  apiReorderSampleImages,
   apiUpdateSample,
+  apiUploadSampleExtraImages,
   apiUploadSampleImage,
 } from '../lib/api.js'
 import { useUnsavedChanges } from '../lib/navigation.jsx'
 import { fmtDate, fmtDateTime, todayISO, useStore } from '../lib/store.jsx'
+import { AddColumnButton, DynamicCellInput, DynamicColumnManagerModal, DynamicFormFields, ResizableTh, useModuleColumns } from '../components/DynamicColumns.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
+import RecycleBinPanel from '../components/RecycleBinPanel.jsx'
 import { RemarksButton, RemarksModal } from '../components/RemarksPanel.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
 
@@ -37,32 +42,42 @@ export default function SampleDispatched({ go }) {
   const { backend, currentUser, can, showToast } = useStore()
   const isOnline = backend?.status === 'online'
   const canWrite = can('samples:write')
+  const canReadBin = can('recycle_bin:read') || canWrite
+  const sampleCols = useModuleColumns('sample_dispatches')
+  const customCols = sampleCols.columns
 
+  const [modeTab, setModeTab] = useState('records') // records | recycle
+  const [binCount, setBinCount] = useState(0)
   const [items, setItems] = useState([])
-  const [customCols, setCustomCols] = useState([])
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [formOpen, setFormOpen] = useState(false)
   const [form, setForm] = useState(() => emptyForm(currentUser?.name || ''))
-  const [pendingSampleFile, setPendingSampleFile] = useState(null)
-  const [pendingSamplePreview, setPendingSamplePreview] = useState('')
+  const [pendingSampleFiles, setPendingSampleFiles] = useState([])
+  const [pendingSamplePreviews, setPendingSamplePreviews] = useState([])
   const [dirty, setDirty] = useState(false)
   const [q, setQ] = useState('')
   const [factoryFilter, setFactoryFilter] = useState('')
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
+  const [sortBy, setSortBy] = useState('')
+  const [sortDir, setSortDir] = useState('asc')
   const [historyTarget, setHistoryTarget] = useState(null)
   const [remarkTarget, setRemarkTarget] = useState(null)
   const [remarkCounts, setRemarkCounts] = useState({})
   const [confirmDelete, setConfirmDelete] = useState(null)
   const [colModalOpen, setColModalOpen] = useState(false)
-  const [colDrafts, setColDrafts] = useState([])
-  const [newColLabel, setNewColLabel] = useState('')
-  const [newColType, setNewColType] = useState('text')
   const [exporting, setExporting] = useState(false)
   const sampleFileRef = useRef(null)
 
   useUnsavedChanges(formOpen && dirty, 'Sample Dispatched Form')
+
+  useEffect(() => {
+    if (!isOnline || !canReadBin) return
+    apiFetchRecycleBin({ status: 'deleted', binScope: 'sample_dispatch', limit: 1 })
+      .then((res) => setBinCount(res?.stats?.deleted_count ?? 0))
+      .catch(() => {})
+  }, [isOnline, canReadBin])
 
   const loadData = useCallback(async () => {
     if (!isOnline) return
@@ -76,7 +91,9 @@ export default function SampleDispatched({ go }) {
       })
       const list = res.items || []
       setItems(list)
-      setCustomCols(res.custom_columns || [])
+      if (res.custom_columns) sampleCols.setColumns(res.custom_columns)
+      if (res.custom_widths) sampleCols.setWidths(res.custom_widths)
+      if (res.column_order) sampleCols.setColumnOrder(res.column_order)
       if (list.length) {
         apiFetchRemarksBatch('sample_dispatch', list.map((x) => x.id))
           .then((b) => setRemarkCounts(b.counts || {}))
@@ -89,12 +106,30 @@ export default function SampleDispatched({ go }) {
     } finally {
       setLoading(false)
     }
-  }, [isOnline, q, factoryFilter, fromDate, toDate, showToast])
+  }, [isOnline, q, factoryFilter, fromDate, toDate, showToast]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const t = setTimeout(loadData, 150)
     return () => clearTimeout(t)
   }, [loadData])
+
+  const sortedItems = useMemo(() => {
+    if (!sortBy) return items
+    const mult = sortDir === 'desc' ? -1 : 1
+    return [...items].sort((a, b) => {
+      const va = sortBy.startsWith('ext:') ? (a.extra_cols?.[sortBy.slice(4)] ?? '') : (a[sortBy] ?? '')
+      const vb = sortBy.startsWith('ext:') ? (b.extra_cols?.[sortBy.slice(4)] ?? '') : (b[sortBy] ?? '')
+      const na = Number(va)
+      const nb = Number(vb)
+      if (va !== '' && vb !== '' && Number.isFinite(na) && Number.isFinite(nb)) return (na - nb) * mult
+      return String(va).localeCompare(String(vb)) * mult
+    })
+  }, [items, sortBy, sortDir])
+
+  const toggleSort = (key) => {
+    if (sortBy === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    else { setSortBy(key); setSortDir('asc') }
+  }
 
   const stats = useMemo(() => {
     const returned = items.filter((i) => Boolean(i.sample_returning_date)).length
@@ -105,8 +140,8 @@ export default function SampleDispatched({ go }) {
 
   const openNew = () => {
     setForm(emptyForm(currentUser?.name || ''))
-    setPendingSampleFile(null)
-    setPendingSamplePreview('')
+    setPendingSampleFiles([])
+    setPendingSamplePreviews([])
     setDirty(false)
     setFormOpen(true)
   }
@@ -116,9 +151,10 @@ export default function SampleDispatched({ go }) {
       ...emptyForm(currentUser?.name || ''),
       ...row,
       extra_cols: { ...(row.extra_cols || {}) },
+      extra_images: Array.isArray(row.extra_images) ? [...row.extra_images] : [],
     })
-    setPendingSampleFile(null)
-    setPendingSamplePreview('')
+    setPendingSampleFiles([])
+    setPendingSamplePreviews([])
     setDirty(false)
     setFormOpen(true)
   }
@@ -136,14 +172,16 @@ export default function SampleDispatched({ go }) {
         const res = await apiCreateSample(form)
         saved = res.sample
       }
-      if (pendingSampleFile && saved?.id) {
-        const imgRes = await apiUploadSampleImage(saved.id, pendingSampleFile)
+      if (pendingSampleFiles.length && saved?.id) {
+        const imgRes = pendingSampleFiles.length === 1 && !saved.sent_sample_image_url
+          ? await apiUploadSampleImage(saved.id, pendingSampleFiles[0])
+          : await apiUploadSampleExtraImages(saved.id, pendingSampleFiles)
         saved = imgRes.sample
       }
       setDirty(false)
       setFormOpen(false)
-      setPendingSampleFile(null)
-      setPendingSamplePreview('')
+      setPendingSampleFiles([])
+      setPendingSamplePreviews([])
       await loadData()
       showToast(form.id ? `Updated ${saved.sample_code}` : `Saved ${saved.sample_code}`)
     } catch (err) {
@@ -153,13 +191,30 @@ export default function SampleDispatched({ go }) {
     }
   }
 
-  const handleSaveColumns = async (nextCols) => {
+  const handleSaveInlineCustom = async (sampleId, colKey, val) => {
+    setItems((prev) => prev.map((r) => (r.id === sampleId ? { ...r, extra_cols: { ...(r.extra_cols || {}), [colKey]: val } } : r)))
     try {
-      const res = await apiSaveCustomFields('sample_dispatches', nextCols)
-      setCustomCols(res.columns || [])
-      showToast('Custom columns saved')
+      await sampleCols.updateCell(sampleId, colKey, val)
+    } catch {
+      loadData()
+    }
+  }
+
+  const handleMoveSampleImage = async (row, fromIdx, toIdx) => {
+    const allUrls = [
+      ...(row.sent_sample_image_url ? [row.sent_sample_image_url] : []),
+      ...(row.extra_images || []).map((x) => x.url).filter(Boolean),
+    ]
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || toIdx >= allUrls.length) return
+    const [moved] = allUrls.splice(fromIdx, 1)
+    allUrls.splice(toIdx, 0, moved)
+    try {
+      const res = await apiReorderSampleImages(row.id, allUrls)
+      setForm((p) => (p.id === row.id ? { ...p, ...res.sample } : p))
+      await loadData()
+      showToast('Sample image order saved')
     } catch (err) {
-      showToast(err?.message || 'Could not save custom columns.')
+      showToast(err?.message || 'Could not reorder sample images.')
     }
   }
 
@@ -193,9 +248,7 @@ export default function SampleDispatched({ go }) {
               {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Export Excel (with Images)
             </button>
             {canWrite && (
-              <button type="button" className={btnGhost} onClick={() => { setColDrafts(customCols.map((c) => ({ ...c }))); setColModalOpen(true) }}>
-                <Columns3 size={14} /> Custom Columns
-              </button>
+              <AddColumnButton count={customCols.length} onClick={() => setColModalOpen(true)} />
             )}
             {canWrite && (
               <button type="button" className={btnPrimary} onClick={openNew}>
@@ -205,6 +258,44 @@ export default function SampleDispatched({ go }) {
           </>
         }
       />
+
+      <div className="mb-5 inline-flex flex-wrap gap-1 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={modeTab === 'records'}
+          onClick={() => setModeTab('records')}
+          className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[12.5px] font-semibold transition ${modeTab === 'records' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}`}
+        >
+          <Upload size={14} /> Sample Dispatched Records ({items.length})
+        </button>
+        {canReadBin && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={modeTab === 'recycle'}
+            onClick={() => setModeTab('recycle')}
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[12.5px] font-semibold transition ${modeTab === 'recycle' ? 'bg-rose-600 text-white shadow-sm' : 'text-slate-600 hover:text-rose-700'}`}
+          >
+            <Trash2 size={14} /> Sample Dispatch Recycle Bin
+            {binCount > 0 && (
+              <span className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${modeTab === 'recycle' ? 'bg-white/25 text-white' : 'bg-rose-100 text-rose-700'}`}>
+                {binCount}
+              </span>
+            )}
+          </button>
+        )}
+      </div>
+
+      {modeTab === 'recycle' ? (
+        <RecycleBinPanel
+          binScope="sample_dispatch"
+          title="Sample Dispatched Details Recycle Bin"
+          onCountChange={setBinCount}
+          onRestored={loadData}
+        />
+      ) : (
+        <>
 
       <section className="mb-6 grid grid-cols-1 gap-3.5 min-[360px]:grid-cols-2 xl:grid-cols-4 xl:gap-4">
         <StatCard label="Total Sample Records" value={stats.total} hint="Saved in database" icon={Upload} accent="clay" />
@@ -258,12 +349,24 @@ export default function SampleDispatched({ go }) {
                   <th>Received By</th>
                   <th>Remark 1</th>
                   <th>Remark 2</th>
-                  {customCols.map((c) => <th key={c.key}>{c.label}</th>)}
+                  {customCols.map((c) => (
+                    <ResizableTh
+                      key={c.key}
+                      colKey={c.key}
+                      width={sampleCols.widthOf(c.key, 150)}
+                      onResize={canWrite ? sampleCols.saveWidth : undefined}
+                    >
+                      <button type="button" onClick={() => toggleSort(`ext:${c.key}`)} className="inline-flex items-center gap-1 hover:text-orange-700">
+                        <span>{c.label}</span>
+                        <ArrowUpDown size={11} className={sortBy === `ext:${c.key}` ? 'text-orange-600' : 'text-slate-400'} />
+                      </button>
+                    </ResizableTh>
+                  ))}
                   <th className="!text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {items.map((r) => (
+                {sortedItems.map((r) => (
                   <tr key={r.id}>
                     <td className="font-mono text-[11px] font-bold text-slate-900">{r.sample_code}</td>
                     <td>
@@ -272,19 +375,30 @@ export default function SampleDispatched({ go }) {
                       </button>
                     </td>
                     <td>
-                      {r.model_image_url ? (
-                        <img src={r.model_image_url} alt={r.model_no} loading="lazy" className="h-11 w-12 rounded-lg bg-slate-50 object-contain ring-1 ring-slate-200" />
-                      ) : '—'}
+                      <div className="flex items-center gap-1">
+                        {(r.model_photos?.length ? r.model_photos : (r.model_image_url ? [r.model_image_url] : [])).slice(0, 3).map((u, pi) => (
+                          <img key={pi} src={u} alt={r.model_no} loading="lazy" className="h-11 w-12 shrink-0 rounded-lg bg-slate-50 object-contain ring-1 ring-slate-200" />
+                        ))}
+                        {!(r.model_photos?.length || r.model_image_url) && '—'}
+                      </div>
                     </td>
                     <td className="font-medium text-slate-900">{r.factory_name || '—'}</td>
                     <td>{r.sample_sent_by || '—'}</td>
                     <td className="whitespace-nowrap font-mono text-[11.5px]">{fmtDate(r.sample_sending_date)}</td>
                     <td>
-                      {r.sent_sample_image_url ? (
-                        <a href={r.sent_sample_image_url} target="_blank" rel="noreferrer">
-                          <img src={r.sent_sample_image_url} alt="Sent sample" loading="lazy" className="h-11 w-12 rounded-lg bg-slate-50 object-cover ring-1 ring-slate-200" />
-                        </a>
-                      ) : '—'}
+                      <div className="flex items-center gap-1">
+                        {r.sent_sample_image_url && (
+                          <a href={r.sent_sample_image_url} target="_blank" rel="noreferrer">
+                            <img src={r.sent_sample_image_url} alt="Sent sample" loading="lazy" className="h-11 w-12 rounded-lg bg-slate-50 object-cover ring-1 ring-slate-200" />
+                          </a>
+                        )}
+                        {(r.extra_images || []).slice(0, 2).map((ei, idx) => (
+                          <a key={idx} href={ei.url} target="_blank" rel="noreferrer">
+                            <img src={ei.url} alt="" loading="lazy" className="h-11 w-11 rounded-lg bg-slate-50 object-cover ring-1 ring-slate-200" />
+                          </a>
+                        ))}
+                        {!r.sent_sample_image_url && !(r.extra_images || []).length && '—'}
+                      </div>
                     </td>
                     <td className="whitespace-nowrap font-mono text-[11.5px]">
                       {r.sample_returning_date ? (
@@ -298,7 +412,15 @@ export default function SampleDispatched({ go }) {
                     <td className="max-w-[160px] truncate">{r.remark_1 || '—'}</td>
                     <td className="max-w-[160px] truncate">{r.remark_2 || '—'}</td>
                     {customCols.map((c) => (
-                      <td key={c.key} className="max-w-[150px] truncate">{r.extra_cols?.[c.key] ?? '—'}</td>
+                      <td key={c.key}>
+                        <DynamicCellInput
+                          column={c}
+                          value={r.extra_cols?.[c.key] ?? ''}
+                          disabled={!canWrite}
+                          onSave={(v) => handleSaveInlineCustom(r.id, c.key, v)}
+                          onUploadImage={sampleCols.uploadImage}
+                        />
+                      </td>
                     ))}
                     <td className="!text-right">
                       <span className="inline-flex items-center gap-1">
@@ -340,6 +462,8 @@ export default function SampleDispatched({ go }) {
           />
         )}
       </section>
+      </>
+      )}
 
       {formOpen && (
         <Modal
@@ -398,32 +522,61 @@ export default function SampleDispatched({ go }) {
 
             <div className="sm:col-span-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="lbl !mb-0">Sent Sample Image</span>
+                <span className="lbl !mb-0">Sent Sample Photographs (Multiple supported)</span>
                 <button type="button" className={btnSmall} onClick={() => sampleFileRef.current?.click()}>
-                  <ImagePlus size={13} /> {pendingSampleFile || form.sent_sample_image_url ? 'Change Photo' : 'Upload Sample Photo'}
+                  <ImagePlus size={13} /> Upload Sample Photo(s)
                 </button>
                 <input
                   ref={sampleFileRef}
                   type="file"
                   accept="image/*"
+                  multiple
                   className="hidden"
                   onChange={(e) => {
-                    const f = e.target.files?.[0]
+                    const files = [...(e.target.files || [])]
                     e.target.value = ''
-                    if (!f) return
+                    if (!files.length) return
                     setDirty(true)
-                    setPendingSampleFile(f)
-                    setPendingSamplePreview(URL.createObjectURL(f))
+                    setPendingSampleFiles((p) => [...p, ...files])
+                    setPendingSamplePreviews((p) => [...p, ...files.map((f) => URL.createObjectURL(f))])
                   }}
                 />
               </div>
-              {(pendingSamplePreview || form.sent_sample_image_url) && (
-                <img
-                  src={pendingSamplePreview || form.sent_sample_image_url}
-                  alt="Sent sample preview"
-                  className="mt-2.5 h-28 w-auto rounded-lg bg-white object-contain ring-1 ring-slate-200"
-                />
-              )}
+              <div className="mt-2.5 flex flex-wrap gap-2.5">
+                {[
+                  ...(form.sent_sample_image_url ? [{ url: form.sent_sample_image_url, isPrimary: true }] : []),
+                  ...(form.extra_images || []).map((ei, idx) => ({ url: ei.url, extraIdx: idx })),
+                ].map((im, idx, arr) => (
+                  <div key={`${im.url}-${idx}`} className="relative rounded-lg border border-slate-200 bg-white p-1">
+                    <img src={im.url} alt="" className="h-20 w-20 rounded object-cover" />
+                    <div className="mt-1 flex items-center justify-between gap-0.5">
+                      <button type="button" disabled={idx === 0} onClick={() => handleMoveSampleImage(form, idx, idx - 1)} className="rounded border px-1 py-0.5 text-[10px] disabled:opacity-30"><ArrowLeft size={10} /></button>
+                      <button type="button" disabled={idx === arr.length - 1} onClick={() => handleMoveSampleImage(form, idx, idx + 1)} className="rounded border px-1 py-0.5 text-[10px] disabled:opacity-30"><ArrowRight size={10} /></button>
+                      {!im.isPrimary && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const res = await apiDeleteSampleExtraImage(form.id, im.extraIdx)
+                            setForm((p) => ({ ...p, ...res.sample }))
+                            setBinCount((c) => c + 1)
+                            await loadData()
+                            showToast('Sample image moved to Sample Dispatch Recycle Bin')
+                          }}
+                          className="rounded border border-rose-200 px-1 py-0.5 text-rose-600"
+                        >
+                          <Trash2 size={10} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {pendingSamplePreviews.map((pv, i) => (
+                  <div key={`pending-${i}`} className="relative rounded-lg border border-dashed border-orange-300 bg-orange-50 p-1">
+                    <img src={pv} alt="Pending" className="h-20 w-20 rounded object-cover" />
+                    <span className="mt-1 block text-center text-[9.5px] font-semibold text-orange-700">New</span>
+                  </div>
+                ))}
+              </div>
             </div>
 
             <Field label="Remark 1 (Sample Sending)">
@@ -433,19 +586,15 @@ export default function SampleDispatched({ go }) {
               <input className={inputCls} value={form.remark_2} onChange={(e) => { setDirty(true); setForm({ ...form, remark_2: e.target.value }) }} placeholder="Preserved in remarks history" />
             </Field>
 
-            {customCols.map((c) => (
-              <Field key={c.key} label={c.label}>
-                <input
-                  type={c.type === 'date' ? 'date' : c.type === 'number' ? 'number' : 'text'}
-                  className={inputCls}
-                  value={form.extra_cols?.[c.key] ?? ''}
-                  onChange={(e) => {
-                    setDirty(true)
-                    setForm((p) => ({ ...p, extra_cols: { ...(p.extra_cols || {}), [c.key]: e.target.value } }))
-                  }}
-                />
-              </Field>
-            ))}
+            <DynamicFormFields
+              columns={customCols}
+              values={form.extra_cols || {}}
+              onChange={(k, v) => {
+                setDirty(true)
+                setForm((p) => ({ ...p, extra_cols: { ...(p.extra_cols || {}), [k]: v } }))
+              }}
+              onUploadImage={sampleCols.uploadImage}
+            />
 
             <div className="sm:col-span-2 flex justify-end gap-2 border-t border-slate-200 pt-3">
               <button type="button" className={btnGhost} onClick={() => setFormOpen(false)}>Cancel</button>
@@ -489,75 +638,26 @@ export default function SampleDispatched({ go }) {
         title={remarkTarget ? `Sample Remarks · ${remarkTarget.sample_code}` : ''}
       />
 
-      {colModalOpen && (
-        <Modal title="Custom Columns · Sample Dispatched" sub="Add, rename, reorder, change types, or remove columns (removed columns move to Recycle Bin)." onClose={() => setColModalOpen(false)}>
-          <div className="space-y-4">
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault()
-                if (!newColLabel.trim()) return
-                const key = newColLabel.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || `col_${Date.now()}`
-                const next = [...colDrafts, { key, label: newColLabel.trim(), type: newColType }]
-                setColDrafts(next)
-                await handleSaveColumns(next)
-                setNewColLabel('')
-              }}
-              className="flex flex-wrap items-end gap-2"
-            >
-              <Field label="Column Name *" className="min-w-[160px] flex-1">
-                <input required className={inputCls} value={newColLabel} onChange={(e) => setNewColLabel(e.target.value)} placeholder="e.g. Courier Tracking" />
-              </Field>
-              <Field label="Type">
-                <select className={inputCls} value={newColType} onChange={(e) => setNewColType(e.target.value)}>
-                  <option value="text">Text</option>
-                  <option value="number">Number</option>
-                  <option value="date">Date</option>
-                  <option value="currency">Currency</option>
-                  <option value="multiline">Multi-line</option>
-                </select>
-              </Field>
-              <button type="submit" className={btnPrimary}><Plus size={14} /> Add</button>
-            </form>
-            <div className="space-y-2 border-t border-slate-100 pt-3">
-              {colDrafts.map((c, idx) => (
-                <div key={c.key} className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[12px]">
-                  <div className="flex gap-1">
-                    <button type="button" disabled={idx === 0} onClick={() => { const n = [...colDrafts]; [n[idx - 1], n[idx]] = [n[idx], n[idx - 1]]; setColDrafts(n) }} className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white disabled:opacity-35"><ArrowUp size={12} /></button>
-                    <button type="button" disabled={idx === colDrafts.length - 1} onClick={() => { const n = [...colDrafts]; [n[idx + 1], n[idx]] = [n[idx], n[idx + 1]]; setColDrafts(n) }} className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white disabled:opacity-35"><ArrowDown size={12} /></button>
-                  </div>
-                  <input className="inp !h-8 min-w-[120px] flex-1 !bg-white !text-[12px]" value={c.label} onChange={(e) => setColDrafts((p) => p.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))} />
-                  <select className="inp !h-8 !w-auto !bg-white !text-[12px]" value={c.type || 'text'} onChange={(e) => setColDrafts((p) => p.map((x, i) => (i === idx ? { ...x, type: e.target.value } : x)))}>
-                    <option value="text">Text</option>
-                    <option value="number">Number</option>
-                    <option value="date">Date</option>
-                    <option value="currency">Currency</option>
-                    <option value="multiline">Multi-line</option>
-                  </select>
-                  <button type="button" className={btnSmall} onClick={() => setColDrafts((p) => p.filter((_, i) => i !== idx))}>
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              ))}
-              {!colDrafts.length && <p className="text-[12px] text-slate-500">No custom columns added yet.</p>}
-            </div>
-            <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
-              <button type="button" className={btnGhost} onClick={() => setColModalOpen(false)}>Close</button>
-              <button type="button" className={btnPrimary} onClick={async () => { await handleSaveColumns(colDrafts); setColModalOpen(false) }}>Save Columns</button>
-            </div>
-          </div>
-        </Modal>
-      )}
+      <DynamicColumnManagerModal
+        open={colModalOpen}
+        title="Custom Columns · Sample Dispatched Details"
+        sub="Independent unlimited columns for Sample Dispatched Details. Deleted columns move to the Sample Dispatch Recycle Bin."
+        columns={customCols}
+        onSave={sampleCols.saveColumns}
+        onClose={() => setColModalOpen(false)}
+      />
 
       {confirmDelete && (
         <ConfirmDialog
           title={`Move sample ${confirmDelete.sample_code} to Recycle Bin?`}
-          message={`Move sample dispatch record for ${confirmDelete.model_no || 'this item'} to Recently Deleted? You can restore it with its photos within 30 days.`}
+          message={`Move sample dispatch record for ${confirmDelete.model_no || 'this item'} to the Sample Dispatched Details Recycle Bin? You can restore it with its photos within 30 days.`}
           confirmLabel="Move to Recycle Bin"
           onConfirm={async () => {
             await apiDeleteSample(confirmDelete.id)
             setConfirmDelete(null)
+            setBinCount((c) => c + 1)
             await loadData()
-            showToast('Sample record moved to Recently Deleted (Recycle Bin)')
+            showToast('Sample record moved to Sample Dispatch Recycle Bin')
           }}
           onClose={() => setConfirmDelete(null)}
         />

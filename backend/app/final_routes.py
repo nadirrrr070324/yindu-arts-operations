@@ -17,8 +17,13 @@ from sqlalchemy.orm import Session
 from .auth import get_current_user, require_perm, write_audit_log
 from .db import (
     CostingPaper,
+    CostingRecord,
     CustomFieldConfig,
     Dispatch,
+    ExcelRecord,
+    MaterialAllocation,
+    MaterialItem,
+    MaterialMovement,
     Model,
     Order,
     OrderFollowUp,
@@ -31,6 +36,7 @@ from .db import (
 from .excel_export import build_workbook_bytes, format_remarks_history_lines
 from .recycle_bin import move_to_recycle_bin
 from .remarks_routes import entity_ids_matching_remark, get_remarks_map, record_remark_note
+from .security import has_permission
 from .storage import storage_url
 
 router = APIRouter(prefix="/api", tags=["final-modules"])
@@ -77,12 +83,16 @@ def configure_final_routes(storage_root: Path) -> None:
     _STORAGE_ROOT_REF = storage_root
     (storage_root / "costing_papers").mkdir(parents=True, exist_ok=True)
     (storage_root / "samples").mkdir(parents=True, exist_ok=True)
+    (storage_root / "custom_media").mkdir(parents=True, exist_ok=True)
+    (storage_root / "order_images").mkdir(parents=True, exist_ok=True)
 
 
 def _storage_root() -> Path:
     root = _STORAGE_ROOT_REF or (Path(__file__).resolve().parents[1] / "storage").resolve()
     (root / "costing_papers").mkdir(parents=True, exist_ok=True)
     (root / "samples").mkdir(parents=True, exist_ok=True)
+    (root / "custom_media").mkdir(parents=True, exist_ok=True)
+    (root / "order_images").mkdir(parents=True, exist_ok=True)
     return root
 
 
@@ -152,38 +162,145 @@ def _next_code(db: Session, col: Any, prefix: str, start: int = 1001) -> str:
     return f"{prefix}{max_num + 1}"
 
 
-def _sanitize_custom_columns(raw_cols: Any) -> list[dict[str, str]]:
+CUSTOM_FIELD_MODULES: dict[str, dict[str, Any]] = {
+    "sample_dispatches": {"model": SampleDispatch, "json_attr": "extra_cols_json", "perms": ("samples:write",), "bin_section": "Sample Dispatched Details", "label": "Sample Dispatched Details", "remark_entity": "sample_dispatch"},
+    "pricing_records": {"model": PricingRecord, "json_attr": "extra_cols_json", "perms": ("pricing:write",), "bin_section": "Pricing Management", "label": "Pricing Management", "remark_entity": "pricing"},
+    "orders": {"model": Order, "json_attr": "extra_cols_json", "perms": ("orders:write",), "bin_section": "Order Management", "label": "Order Management", "remark_entity": "order"},
+    "order_tracing": {"model": Order, "json_attr": "tracing_extra_cols_json", "perms": ("orders:write", "orders:followup"), "bin_section": "Order Management", "label": "Order Tracing & Follow-Up", "remark_entity": "order"},
+    "dispatches": {"model": Dispatch, "json_attr": "extra_cols_json", "perms": ("dispatch:write", "orders:write"), "bin_section": "Order Management", "label": "Order Dispatch", "remark_entity": "dispatch"},
+    "models": {"model": Model, "json_attr": "extra_cols_json", "perms": ("catalogue:write",), "bin_section": "Model Library", "label": "Model Library", "remark_entity": "model"},
+    "materials": {"model": MaterialItem, "json_attr": "extra_cols_json", "perms": ("orders:write",), "bin_section": "Material Management", "label": "Material Management", "remark_entity": "material"},
+    "allocations": {"model": MaterialAllocation, "json_attr": "extra_cols_json", "perms": ("orders:write", "allocations:approve"), "bin_section": "Material Management", "label": "Material Approval", "remark_entity": "allocation"},
+    "material_movements": {"model": MaterialMovement, "json_attr": "extra_cols_json", "perms": ("orders:write",), "bin_section": "Material Management", "label": "Material Movements", "remark_entity": "material"},
+    "costings": {"model": CostingRecord, "json_attr": "extra_cols_json", "perms": ("catalogue:write",), "bin_section": "Costing", "label": "Costing History", "remark_entity": "costing"},
+    "excel_records": {"model": ExcelRecord, "json_attr": "payload_json", "perms": ("excel:import", "orders:write"), "bin_section": "Excel Manager", "label": "Excel Search & Export", "remark_entity": "excel_record"},
+}
+
+ALLOWED_CUSTOM_COL_TYPES = {
+    "text",
+    "number",
+    "date",
+    "quantity",
+    "currency",
+    "dropdown",
+    "select",
+    "checkbox",
+    "image",
+    "remarks",
+    "multiline",
+}
+
+
+def _module_meta(module_key: str) -> dict[str, Any]:
+    meta = CUSTOM_FIELD_MODULES.get(module_key)
+    if meta is None:
+        raise HTTPException(status_code=404, detail=f"Unknown custom field module '{module_key}'")
+    return meta
+
+
+def _require_module_write(actor: User, module_key: str) -> dict[str, Any]:
+    meta = _module_meta(module_key)
+    if not any(has_permission(actor.role, p) for p in meta["perms"]):
+        raise HTTPException(status_code=403, detail=f"Not permitted to edit columns or values for {meta['label']}")
+    return meta
+
+
+def _sanitize_custom_columns(raw_cols: Any, *, enforce_unique_labels: bool = True) -> list[dict[str, Any]]:
     if not isinstance(raw_cols, list):
         return []
-    out: list[dict[str, str]] = []
-    seen: set[str] = set()
-    allowed = {"text", "number", "currency", "date", "select", "multiline"}
+    out: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    seen_labels: set[str] = set()
     for idx, c in enumerate(raw_cols):
         if not isinstance(c, dict):
             continue
         label = str(c.get("label") or "").strip()
         if not label:
             continue
-        key = str(c.get("key") or "").strip() or re.sub(r"[^a-z0-9_]+", "_", label.lower()).strip("_") or f"col_{idx + 1}"
-        if key in seen:
+        lbl_norm = label.lower()
+        if enforce_unique_labels and lbl_norm in seen_labels:
+            raise HTTPException(status_code=422, detail=f"Duplicate column name '{label}'. Every column in a module must have a unique name.")
+        seen_labels.add(lbl_norm)
+        key = str(c.get("key") or "").strip() or re.sub(r"[^a-z0-9_]+", "_", lbl_norm).strip("_") or f"col_{idx + 1}"
+        if key in seen_keys:
             suffix = 2
-            while f"{key}_{suffix}" in seen:
+            while f"{key}_{suffix}" in seen_keys:
                 suffix += 1
             key = f"{key}_{suffix}"
-        seen.add(key)
+        seen_keys.add(key)
         ctype = str(c.get("type") or "text").strip().lower()
-        out.append({"key": key, "label": label, "type": ctype if ctype in allowed else "text"})
+        if ctype == "select":
+            ctype = "dropdown"
+        if ctype not in ALLOWED_CUSTOM_COL_TYPES:
+            ctype = "text"
+        raw_opts = c.get("options")
+        options: list[str] = []
+        if isinstance(raw_opts, list):
+            options = [str(o).strip() for o in raw_opts if str(o).strip()]
+        elif isinstance(raw_opts, str):
+            options = [x.strip() for x in raw_opts.split(",") if x.strip()]
+        try:
+            width = int(float(c.get("width") or 0))
+        except (TypeError, ValueError):
+            width = 0
+        col_obj: dict[str, Any] = {
+            "key": key,
+            "label": label,
+            "type": ctype,
+        }
+        if options:
+            col_obj["options"] = options
+        if width > 0:
+            col_obj["width"] = max(72, min(600, width))
+        out.append(col_obj)
     return out
 
 
-def _get_custom_cols(db: Session, module_key: str) -> list[dict[str, str]]:
+def _get_custom_cols(db: Session, module_key: str) -> list[dict[str, Any]]:
     cfg = db.query(CustomFieldConfig).filter(CustomFieldConfig.module_key == module_key).one_or_none()
     return _parse_json_list(cfg.columns_json) if cfg else []
 
 
+def _get_custom_config_bundle(db: Session, module_key: str) -> dict[str, Any]:
+    cfg = db.query(CustomFieldConfig).filter(CustomFieldConfig.module_key == module_key).one_or_none()
+    if cfg is None:
+        return {"module_key": module_key, "columns": [], "widths": {}, "column_order": []}
+    return {
+        "module_key": module_key,
+        "columns": _parse_json_list(cfg.columns_json),
+        "widths": _parse_json_dict(getattr(cfg, "widths_json", "{}")),
+        "column_order": _parse_json_list(getattr(cfg, "column_order_json", "[]")),
+    }
+
+
+def _export_custom_col_defs(custom_cols: list[dict[str, Any]], key_prefix: str = "__ext_") -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for c in custom_cols:
+        ctype = str(c.get("type") or "text").lower()
+        ex_type = ctype if ctype in {"text", "number", "currency", "quantity", "date", "image", "checkbox", "multiline"} else "text"
+        col_def: dict[str, Any] = {
+            "key": f"{key_prefix}{c['key']}",
+            "label": c["label"],
+            "type": ex_type,
+        }
+        if c.get("width"):
+            col_def["width"] = round(max(10.0, float(c["width"]) / 7.2), 1)
+        out.append(col_def)
+    return out
+
+
 # ---------------------------------------------------------------------------
-# Custom Columns Config (Sample Dispatched Details & Pricing Management)
+# Universal Independent Custom Columns Config (ALL Modules)
 # ---------------------------------------------------------------------------
+
+
+@router.get("/custom-fields/file/{filename}")
+def serve_custom_field_file(filename: str, _user: User = Depends(get_current_user)) -> FileResponse:
+    root = (_storage_root() / "custom_media").resolve()
+    target = (root / Path(filename).name).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Custom image not found")
+    return FileResponse(target, headers={"Cache-Control": "private, max-age=3600"})
 
 
 @router.get("/custom-fields/{module_key}")
@@ -192,40 +309,35 @@ def get_custom_fields(
     _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    if module_key not in {"sample_dispatches", "pricing_records"}:
-        raise HTTPException(status_code=404, detail="Unknown custom field module")
-    return {"module_key": module_key, "columns": _get_custom_cols(db, module_key)}
+    _module_meta(module_key)
+    return _get_custom_config_bundle(db, module_key)
 
 
 @router.put("/custom-fields/{module_key}")
 def save_custom_fields(
     module_key: str,
+    request: Request,
     payload: dict[str, Any] = Body(...),
     actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    if module_key not in {"sample_dispatches", "pricing_records"}:
-        raise HTTPException(status_code=404, detail="Unknown custom field module")
-    needed = "samples:write" if module_key == "sample_dispatches" else "pricing:write"
-    from .security import has_permission
-
-    if not has_permission(actor.role, needed):
-        raise HTTPException(status_code=403, detail="Not permitted to edit columns for this section")
-    cols = _sanitize_custom_columns(payload.get("columns"))
+    meta = _require_module_write(actor, module_key)
+    cols = _sanitize_custom_columns(payload.get("columns"), enforce_unique_labels=True)
     cfg = db.query(CustomFieldConfig).filter(CustomFieldConfig.module_key == module_key).one_or_none()
     old_cols = _parse_json_list(cfg.columns_json) if cfg else []
     new_keys = {str(c.get("key")) for c in cols}
     removed_cols = [c for c in old_cols if isinstance(c, dict) and str(c.get("key")) not in new_keys]
     if removed_cols:
-        target_cls = SampleDispatch if module_key == "sample_dispatches" else PricingRecord
+        target_cls = meta["model"]
+        json_attr = meta["json_attr"]
         all_rows = db.query(target_cls).all()
-        section_label = "Sample Dispatched Details" if module_key == "sample_dispatches" else "Pricing Management"
+        section_label = meta["bin_section"]
         for rc in removed_cols:
             rkey = str(rc.get("key") or "")
             vals_by_id: dict[str, Any] = {}
             for row in all_rows:
-                extras = _parse_json_dict(row.extra_cols_json)
-                if rkey in extras:
+                extras = _parse_json_dict(getattr(row, json_attr, "{}"))
+                if rkey in extras and extras[rkey] not in (None, ""):
                     vals_by_id[str(row.id)] = extras[rkey]
             move_to_recycle_bin(
                 db,
@@ -233,18 +345,167 @@ def save_custom_fields(
                 original_id=f"{module_key}:{rkey}",
                 item_name=f"Column: {rc.get('label', rkey)}",
                 section=section_label,
-                original_location=section_label,
+                original_location=meta["label"],
                 snapshot={"module_key": module_key, "column": rc, "values_by_id": vals_by_id},
                 actor=actor,
             )
     if cfg is None:
-        cfg = CustomFieldConfig(module_key=module_key, columns_json=json.dumps(cols, ensure_ascii=False))
+        cfg = CustomFieldConfig(
+            module_key=module_key,
+            columns_json=json.dumps(cols, ensure_ascii=False),
+            widths_json=json.dumps(payload.get("widths") if isinstance(payload.get("widths"), dict) else {}, ensure_ascii=False),
+            column_order_json=json.dumps(payload.get("column_order") if isinstance(payload.get("column_order"), list) else [], ensure_ascii=False),
+        )
         db.add(cfg)
     else:
         cfg.columns_json = json.dumps(cols, ensure_ascii=False)
+        if isinstance(payload.get("widths"), dict):
+            cur_w = _parse_json_dict(getattr(cfg, "widths_json", "{}"))
+            cur_w.update({str(k): max(64, min(700, int(float(v)))) for k, v in payload["widths"].items() if v})
+            cfg.widths_json = json.dumps(cur_w, ensure_ascii=False)
+        if isinstance(payload.get("column_order"), list):
+            cfg.column_order_json = json.dumps([str(x) for x in payload["column_order"] if x], ensure_ascii=False)
+        cfg.updated_at = _utcnow()
+    write_audit_log(
+        db,
+        actor,
+        "Custom columns updated",
+        f"{meta['label']} ({len(cols)} custom column(s))",
+        request.client.host if request.client else "",
+    )
+    db.commit()
+    return _get_custom_config_bundle(db, module_key)
+
+
+@router.patch("/custom-fields/{module_key}/widths")
+def save_custom_field_widths(
+    module_key: str,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_module_write(actor, module_key)
+    raw_widths = payload.get("widths")
+    if not isinstance(raw_widths, dict):
+        raise HTTPException(status_code=422, detail="widths dict is required")
+    cfg = db.query(CustomFieldConfig).filter(CustomFieldConfig.module_key == module_key).one_or_none()
+    if cfg is None:
+        cfg = CustomFieldConfig(module_key=module_key, columns_json="[]", widths_json="{}", column_order_json="[]")
+        db.add(cfg)
+        db.flush()
+    cur_w = _parse_json_dict(getattr(cfg, "widths_json", "{}"))
+    for k, v in raw_widths.items():
+        try:
+            cur_w[str(k)] = max(64, min(700, int(float(v))))
+        except (TypeError, ValueError):
+            continue
+    cfg.widths_json = json.dumps(cur_w, ensure_ascii=False)
+    # Mirror widths onto matching custom column objects
+    cols = _parse_json_list(cfg.columns_json)
+    changed = False
+    for c in cols:
+        if isinstance(c, dict) and str(c.get("key")) in cur_w:
+            c["width"] = cur_w[str(c.get("key"))]
+            changed = True
+    if changed:
+        cfg.columns_json = json.dumps(cols, ensure_ascii=False)
+    cfg.updated_at = _utcnow()
+    db.commit()
+    return _get_custom_config_bundle(db, module_key)
+
+
+@router.patch("/custom-fields/{module_key}/order")
+def save_custom_field_order(
+    module_key: str,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_module_write(actor, module_key)
+    order = payload.get("column_order")
+    if not isinstance(order, list):
+        raise HTTPException(status_code=422, detail="column_order list is required")
+    clean_order = [str(x).strip() for x in order if str(x).strip()]
+    cfg = db.query(CustomFieldConfig).filter(CustomFieldConfig.module_key == module_key).one_or_none()
+    if cfg is None:
+        cfg = CustomFieldConfig(module_key=module_key, columns_json="[]", widths_json="{}", column_order_json=json.dumps(clean_order, ensure_ascii=False))
+        db.add(cfg)
+    else:
+        cfg.column_order_json = json.dumps(clean_order, ensure_ascii=False)
         cfg.updated_at = _utcnow()
     db.commit()
-    return {"module_key": module_key, "columns": cols}
+    return _get_custom_config_bundle(db, module_key)
+
+
+@router.post("/custom-fields/{module_key}/upload-image")
+async def upload_custom_field_image(
+    module_key: str,
+    file: UploadFile = File(...),
+    actor: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    _require_module_write(actor, module_key)
+    orig = file.filename or "image.jpg"
+    ext = Path(orig).suffix.lower()
+    if ext not in ALLOWED_SAMPLE_IMG_EXTS:
+        raise HTTPException(status_code=400, detail="Unsupported image format (use JPG, PNG, or WEBP)")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty image")
+    if len(data) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Image exceeds 15 MB")
+    fname = f"cf-{module_key}-{uuid.uuid4().hex}{ext}"
+    dest = (_storage_root() / "custom_media" / fname).resolve()
+    dest.write_bytes(data)
+    return {"filename": fname, "url": f"/api/custom-fields/file/{fname}"}
+
+
+@router.patch("/custom-fields/{module_key}/record/{record_id}")
+def update_custom_field_cell(
+    module_key: str,
+    record_id: str,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    meta = _require_module_write(actor, module_key)
+    target_cls = meta["model"]
+    json_attr = meta["json_attr"]
+    row = None
+    if str(record_id).isdigit():
+        row = db.query(target_cls).filter(target_cls.id == int(record_id)).one_or_none()
+    if row is None and module_key == "models":
+        row = db.query(Model).filter(func.lower(Model.model_no) == str(record_id).strip().lower()).first()
+    elif row is None and module_key in {"orders", "order_tracing"}:
+        row = db.query(Order).filter(Order.order_code == str(record_id).strip()).one_or_none()
+    elif row is None and module_key == "dispatches":
+        row = db.query(Dispatch).filter(Dispatch.dispatch_code == str(record_id).strip()).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Record not found")
+
+    values = payload.get("values") if isinstance(payload.get("values"), dict) else None
+    if values is None and "key" in payload:
+        values = {str(payload["key"]): payload.get("value", "")}
+    if not values:
+        raise HTTPException(status_code=422, detail="Provide 'values' dict or 'key'+'value'")
+
+    cur = _parse_json_dict(getattr(row, json_attr, "{}"))
+    for k, v in values.items():
+        cur[str(k)] = "" if v is None else v
+    setattr(row, json_attr, json.dumps(cur, ensure_ascii=False))
+    if hasattr(row, "updated_at"):
+        row.updated_at = _utcnow()
+    if hasattr(row, "updated_by_name"):
+        row.updated_by_name = actor.name
+
+    # Keep remark history updated if a remarks-type custom column was modified
+    col_types = {str(c.get("key")): str(c.get("type") or "") for c in _get_custom_cols(db, module_key)}
+    for k, v in values.items():
+        if col_types.get(str(k)) == "remarks" and str(v or "").strip():
+            eid = getattr(row, "order_code", None) if module_key in {"orders", "order_tracing"} else (getattr(row, "model_no", None) if module_key == "models" else row.id)
+            record_remark_note(db, meta["remark_entity"], eid, str(v).strip(), actor, remark_type="update", entity_label=f"{meta['label']} · {k}")
+
+    db.commit()
+    return {"module_key": module_key, "record_id": row.id, "extra_cols": cur}
 
 
 # ---------------------------------------------------------------------------
@@ -252,23 +513,37 @@ def save_custom_fields(
 # ---------------------------------------------------------------------------
 
 
+def _model_photo_urls(db: Session, model_id: int | None) -> list[str]:
+    if not model_id:
+        return []
+    phs = (
+        db.query(Photo)
+        .filter(Photo.model_id == model_id)
+        .order_by(Photo.sort_order.asc(), Photo.id.asc())
+        .all()
+    )
+    return [storage_url(p.thumb_path or p.storage_path) for p in phs]
+
+
 def _sample_dict(row: SampleDispatch, db: Session | None = None) -> dict[str, Any]:
-    img = row.model_image_url or ""
-    if not img and row.model_id and db is not None:
-        img = _primary_photo_url(db, row.model_id)
+    model_photos = _model_photo_urls(db, row.model_id) if (row.model_id and db is not None) else []
+    img = model_photos[0] if model_photos else (row.model_image_url or "")
     sent_url = row.sent_sample_image_url or ""
     if not sent_url and row.sent_sample_image_path:
         sent_url = f"/api/sample-dispatches/file/{Path(row.sent_sample_image_path).name}"
+    extra_imgs = [x for x in _parse_json_list(getattr(row, "extra_images_json", "[]")) if isinstance(x, dict)]
     return {
         "id": row.id,
         "sample_code": row.sample_code,
         "model_id": row.model_id,
         "model_no": row.model_no or "",
         "model_image_url": img,
+        "model_photos": model_photos if model_photos else ([img] if img else []),
         "factory_name": row.factory_name or "",
         "sample_sent_by": row.sample_sent_by or "",
         "sample_sending_date": row.sample_sending_date or "",
         "sent_sample_image_url": sent_url,
+        "extra_images": extra_imgs,
         "sample_returning_date": row.sample_returning_date or "",
         "receiving_factory_name": row.receiving_factory_name or "",
         "sample_received_by": row.sample_received_by or "",
@@ -352,10 +627,13 @@ def list_sample_dispatches(
         query = query.filter(or_(*conds))
     total = query.count()
     rows = query.order_by(SampleDispatch.id.desc()).offset(offset).limit(limit).all()
+    custom_cfg = _get_custom_config_bundle(db, "sample_dispatches")
     return {
         "items": [_sample_dict(r, db) for r in rows],
         "total": total,
-        "custom_columns": _get_custom_cols(db, "sample_dispatches"),
+        "custom_columns": custom_cfg["columns"],
+        "custom_widths": custom_cfg["widths"],
+        "column_order": custom_cfg["column_order"],
     }
 
 
@@ -434,7 +712,12 @@ def export_sample_dispatches_excel(
         ]
     )
     if include_images:
-        columns.append({"key": "__sent_img", "label": "Sent Sample Image", "type": "image"})
+        max_sent_imgs = max((1 + len([x for x in _parse_json_list(getattr(r, "extra_images_json", "[]")) if isinstance(x, dict)]) if (r.sent_sample_image_url or r.sent_sample_image_path) else len([x for x in _parse_json_list(getattr(r, "extra_images_json", "[]")) if isinstance(x, dict)]) for r in rows), default=1)
+        max_sent_imgs = max(1, max_sent_imgs)
+        for j in range(1, max_sent_imgs + 1):
+            columns.append({"key": f"__sent_img_{j}", "label": "Sent Sample Image" if max_sent_imgs == 1 else f"Sent Sample Image {j}", "type": "image"})
+    else:
+        max_sent_imgs = 0
     columns.extend(
         [
             {"key": "sample_returning_date", "label": "Sample Returning Date", "type": "date"},
@@ -443,7 +726,7 @@ def export_sample_dispatches_excel(
             {"key": "remark_1", "label": "Remark 1 (Sending)", "type": "multiline"},
             {"key": "remark_2", "label": "Remark 2 (Returning)", "type": "multiline"},
             {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
-            *[{"key": f"__ext_{c['key']}", "label": c["label"], "type": c.get("type", "text")} for c in custom_cols],
+            *_export_custom_col_defs(custom_cols),
         ]
     )
 
@@ -473,7 +756,14 @@ def export_sample_dispatches_excel(
                     obj[f"__mimg_{i}"] = sd["model_image_url"]
                 else:
                     obj[f"__mimg_{i}"] = ""
-            obj["__sent_img"] = sd["sent_sample_image_url"]
+            sent_list = []
+            if sd["sent_sample_image_url"]:
+                sent_list.append(sd["sent_sample_image_url"])
+            for ex_im in (sd.get("extra_images") or []):
+                if isinstance(ex_im, dict) and ex_im.get("url"):
+                    sent_list.append(str(ex_im["url"]))
+            for j in range(1, max_sent_imgs + 1):
+                obj[f"__sent_img_{j}"] = sent_list[j - 1] if j <= len(sent_list) else ""
         for c in custom_cols:
             obj[f"__ext_{c['key']}"] = extras.get(c["key"], "")
         export_rows.append(obj)
@@ -607,6 +897,11 @@ async def upload_sample_image(
     if row is None:
         raise HTTPException(status_code=404, detail="Sample dispatch record not found")
     fname, url = await _save_sample_upload(file)
+    if row.sent_sample_image_url:
+        # Preserve previous sample photo inside extra_images instead of overwriting!
+        extra_imgs = [x for x in _parse_json_list(getattr(row, "extra_images_json", "[]")) if isinstance(x, dict)]
+        extra_imgs.append({"filename": row.sent_sample_image_path, "url": row.sent_sample_image_url, "uploaded_by": actor.name})
+        row.extra_images_json = json.dumps(extra_imgs, ensure_ascii=False)
     row.sent_sample_image_path = fname
     row.sent_sample_image_url = url
     hist = _parse_json_list(row.history_json)
@@ -614,6 +909,111 @@ async def upload_sample_image(
     row.history_json = json.dumps(hist, ensure_ascii=False)
     row.updated_by_name = actor.name
     row.updated_at = _utcnow()
+    db.commit()
+    db.refresh(row)
+    return {"sample": _sample_dict(row, db)}
+
+
+@router.post("/sample-dispatches/{sample_id}/images")
+async def upload_sample_extra_images(
+    sample_id: int,
+    files: list[UploadFile] = File(...),
+    actor: User = Depends(require_perm("samples:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    row = db.query(SampleDispatch).filter(SampleDispatch.id == sample_id).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Sample dispatch record not found")
+    extra_imgs = [x for x in _parse_json_list(getattr(row, "extra_images_json", "[]")) if isinstance(x, dict)]
+    for upload in files:
+        fname, url = await _save_sample_upload(upload)
+        if not row.sent_sample_image_url:
+            row.sent_sample_image_path = fname
+            row.sent_sample_image_url = url
+        else:
+            extra_imgs.append({"filename": fname, "url": url, "uploaded_by": actor.name, "uploaded_at": _utcnow().isoformat()})
+    row.extra_images_json = json.dumps(extra_imgs, ensure_ascii=False)
+    row.updated_by_name = actor.name
+    row.updated_at = _utcnow()
+    db.commit()
+    db.refresh(row)
+    return {"sample": _sample_dict(row, db)}
+
+
+@router.patch("/sample-dispatches/{sample_id}/images/reorder")
+def reorder_sample_images(
+    sample_id: int,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("samples:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    row = db.query(SampleDispatch).filter(SampleDispatch.id == sample_id).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Sample dispatch record not found")
+    urls = payload.get("urls")
+    if not isinstance(urls, list):
+        raise HTTPException(status_code=422, detail="urls list is required")
+    all_imgs: list[dict[str, Any]] = []
+    if row.sent_sample_image_url:
+        all_imgs.append({"filename": row.sent_sample_image_path, "url": row.sent_sample_image_url})
+    for x in _parse_json_list(getattr(row, "extra_images_json", "[]")):
+        if isinstance(x, dict) and x.get("url"):
+            all_imgs.append(x)
+    by_url = {str(x["url"]): x for x in all_imgs}
+    ordered: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for u in urls:
+        su = str(u or "")
+        if su in by_url and su not in seen:
+            ordered.append(by_url[su])
+            seen.add(su)
+    for x in all_imgs:
+        su = str(x["url"])
+        if su not in seen:
+            ordered.append(x)
+    if ordered:
+        row.sent_sample_image_path = str(ordered[0].get("filename") or "")
+        row.sent_sample_image_url = str(ordered[0].get("url") or "")
+        row.extra_images_json = json.dumps(ordered[1:], ensure_ascii=False)
+    row.updated_by_name = actor.name
+    row.updated_at = _utcnow()
+    db.commit()
+    db.refresh(row)
+    return {"sample": _sample_dict(row, db)}
+
+
+@router.delete("/sample-dispatches/{sample_id}/images/{img_idx}")
+def delete_sample_extra_image(
+    sample_id: int,
+    img_idx: int,
+    request: Request,
+    actor: User = Depends(require_perm("samples:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    row = db.query(SampleDispatch).filter(SampleDispatch.id == sample_id).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Sample dispatch record not found")
+    extra_imgs = [x for x in _parse_json_list(getattr(row, "extra_images_json", "[]")) if isinstance(x, dict)]
+    if img_idx < 0 or img_idx >= len(extra_imgs):
+        raise HTTPException(status_code=404, detail="Sample image not found")
+    removed = extra_imgs.pop(img_idx)
+    move_to_recycle_bin(
+        db,
+        item_type="sample_image",
+        original_id=f"{row.id}:{img_idx}",
+        item_name=f"Sample Photo · {row.sample_code}",
+        section="Sample Dispatched Details",
+        original_parent_id=row.id,
+        original_location=f"Sample {row.sample_code}",
+        image_preview_url=str(removed.get("url") or ""),
+        snapshot={"sample_id": row.id, "image": removed, "is_primary": False},
+        asset_refs=[{"kind": "sample_image", "filename": str(removed.get("filename") or "")}] if removed.get("filename") else [],
+        actor=actor,
+    )
+    row.extra_images_json = json.dumps(extra_imgs, ensure_ascii=False)
+    row.updated_by_name = actor.name
+    row.updated_at = _utcnow()
+    write_audit_log(db, actor, "Sample image moved to Recycle Bin", row.sample_code, request.client.host if request.client else "")
     db.commit()
     db.refresh(row)
     return {"sample": _sample_dict(row, db)}
@@ -660,6 +1060,7 @@ def delete_sample_dispatch(
                 "sample_received_by": row.sample_received_by or "",
                 "remark_1": row.remark_1 or "",
                 "remark_2": row.remark_2 or "",
+                "extra_images_json": getattr(row, "extra_images_json", "[]") or "[]",
                 "extra_cols_json": row.extra_cols_json or "{}",
                 "history_json": row.history_json or "[]",
                 "version": int(row.version or 1),
@@ -768,6 +1169,8 @@ def list_order_tracing(
             Order.order_placed_by.ilike(pat),
             Order.notes.ilike(pat),
             Order.remarks.ilike(pat),
+            Order.extra_cols_json.ilike(pat),
+            Order.tracing_extra_cols_json.ilike(pat),
             Order.status.ilike(pat),
         ]
         if remark_codes:
@@ -806,13 +1209,17 @@ def list_order_tracing(
         qty = float(o.required_qty or 0.0)
         rate = float(getattr(o, "order_rate", 0.0) or 0.0)
         total_val = float(getattr(o, "total_value", 0.0) or 0.0) or round(qty * rate, 2)
+        m_photos = _model_photo_urls(db, o.model_id)
+        img_cfg = _parse_json_dict(getattr(o, "image_config_json", "{}"))
         items.append(
             {
                 "id": o.id,
                 "order_code": o.order_code,
                 "model_id": o.model_id,
                 "model_no": o.model_no or "",
-                "model_image_url": _primary_photo_url(db, o.model_id),
+                "model_image_url": img_cfg.get("primary_image_url") or (m_photos[0] if m_photos else ""),
+                "model_photos": m_photos,
+                "image_config": img_cfg,
                 "item": o.item or "",
                 "customer": o.customer or "",
                 "location": o.location or "",
@@ -830,6 +1237,8 @@ def list_order_tracing(
                 "status": getattr(o, "status", "Order Placed") or "Order Placed",
                 "notes": o.notes or "",
                 "remarks": getattr(o, "remarks", "") or o.notes or "",
+                "extra_cols": _parse_json_dict(getattr(o, "extra_cols_json", "{}")),
+                "tracing_extra_cols": _parse_json_dict(getattr(o, "tracing_extra_cols_json", "{}")),
                 "dispatched_qty": done,
                 "remaining_qty": max(0.0, round(qty - done, 4)),
                 "follow_up_count": len(f_list),
@@ -840,7 +1249,15 @@ def list_order_tracing(
                 "updated_at": o.updated_at.isoformat() if o.updated_at else None,
             }
         )
-    return {"items": items, "total": len(items), "statuses": ORDER_STATUSES}
+    t_cfg = _get_custom_config_bundle(db, "order_tracing")
+    return {
+        "items": items,
+        "total": len(items),
+        "statuses": ORDER_STATUSES,
+        "custom_columns": t_cfg["columns"],
+        "custom_widths": t_cfg["widths"],
+        "column_order": t_cfg["column_order"],
+    }
 
 
 @router.get("/order-tracing/export", dependencies=[Depends(require_perm("reports:export"))])
@@ -860,6 +1277,7 @@ def export_order_tracing_excel(
 ) -> Response:
     data = list_order_tracing(q, model_no, order_code, factory_name, customer, employee, status, from_date, to_date, actor, db)
     items = data.get("items") or []
+    custom_cols = data.get("custom_columns") or []
     photos_map = _model_photos_map(db, [it["model_id"] for it in items if it.get("model_id")]) if include_images else {}
     remarks_map = get_remarks_map(db, "order", [it["order_code"] for it in items])
     max_imgs = max((len(photos_map.get(it["model_id"], [])) for it in items if it.get("model_id")), default=1) if include_images else 0
@@ -872,7 +1290,7 @@ def export_order_tracing_excel(
     ]
     if include_images:
         for i in range(1, max_imgs + 1):
-            columns.append({"key": f"__img_{i}", "label": "Model Image" if max_imgs == 1 else f"Model Image {i}", "type": "image"})
+            columns.append({"key": f"__img_{i}", "label": "Model Image" if max_imgs == 1 else f"Model Image {i}", "type": "image", "use_image_meta": i == 1})
     columns.extend(
         [
             {"key": "customer", "label": "Client / Party", "type": "text"},
@@ -893,6 +1311,7 @@ def export_order_tracing_excel(
             {"key": "follow_up_history", "label": "Follow-Up Details", "type": "multiline"},
             {"key": "remarks", "label": "Remarks", "type": "multiline"},
             {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
+            *_export_custom_col_defs(custom_cols),
         ]
     )
     export_rows: list[dict[str, Any]] = []
@@ -905,6 +1324,7 @@ def export_order_tracing_excel(
             fu_lines.append(" · ".join(p for p in parts if p))
         obj: dict[str, Any] = {
             **it,
+            "__image_meta": it.get("image_config") or {},
             "follow_up_history": "\n".join(fu_lines),
             "remarks": it.get("remarks") or it.get("notes") or "",
             "remarks_history": format_remarks_history_lines(remarks_map.get(it["order_code"], [])),
@@ -912,7 +1332,13 @@ def export_order_tracing_excel(
         if include_images:
             phs = photos_map.get(it.get("model_id"), []) if it.get("model_id") else []
             for i in range(1, max_imgs + 1):
-                obj[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else (it.get("model_image_url", "") if i == 1 else "")
+                if i == 1 and (it.get("image_config") or {}).get("primary_image_url"):
+                    obj[f"__img_{i}"] = it["image_config"]["primary_image_url"]
+                else:
+                    obj[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else (it.get("model_image_url", "") if i == 1 else "")
+        t_ext = it.get("tracing_extra_cols") or {}
+        for c in custom_cols:
+            obj[f"__ext_{c['key']}"] = t_ext.get(c["key"], "")
         export_rows.append(obj)
 
     xlsx = build_workbook_bytes("Order Tracing", columns, export_rows, _storage_root(), thumb_px=86)
@@ -1037,7 +1463,7 @@ def delete_order_follow_up(
         item_type="order_follow_up",
         original_id=str(fu.id),
         item_name=f"Follow-up {code} · {fu.follow_up_date or ''}".strip(),
-        section="Order Tracing",
+        section="Order Management",
         original_year=orig_yr,
         original_month=orig_mo,
         original_parent_id=fu.order_id,
@@ -1145,11 +1571,14 @@ def list_pricing(
         query = query.filter(or_(*conds))
     rows = query.order_by(PricingRecord.price_date.desc(), PricingRecord.id.desc()).all()
     items = [_pricing_dict(r, db) for r in rows]
+    p_cfg = _get_custom_config_bundle(db, "pricing_records")
     return {
         "items": items,
         "total": len(items),
         "units": PRICING_UNITS,
-        "custom_columns": _get_custom_cols(db, "pricing_records"),
+        "custom_columns": p_cfg["columns"],
+        "custom_widths": p_cfg["widths"],
+        "column_order": p_cfg["column_order"],
     }
 
 
@@ -1220,7 +1649,7 @@ def export_pricing_excel(
             {"key": "price_date", "label": "Date", "type": "date"},
             {"key": "remarks", "label": "Remarks", "type": "multiline"},
             {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
-            *[{"key": f"__ext_{c['key']}", "label": c["label"], "type": c.get("type", "text")} for c in custom_cols],
+            *_export_custom_col_defs(custom_cols),
         ]
     )
 

@@ -16,11 +16,24 @@ const MONTHS = [
   'July', 'August', 'September', 'October', 'November', 'December',
 ]
 
-export default function RecycleBinPanel({ onRestored, onCountChange }) {
+export default function RecycleBinPanel({
+  binScope = '',
+  title = '',
+  onRestored,
+  onCountChange,
+}) {
   const { backend, can, showToast } = useStore()
   const isOnline = backend?.status === 'online'
-  const canRead = can('recycle_bin:read')
-  const canRestore = can('recycle_bin:restore')
+  const canRead =
+    can('recycle_bin:read') ||
+    (binScope === 'sample_dispatch' && can('samples:write')) ||
+    (binScope === 'order_management' && (can('orders:write') || can('dispatch:write'))) ||
+    (binScope === 'excel_manager' && can('excel:import'))
+  const canRestore =
+    can('recycle_bin:restore') ||
+    (binScope === 'sample_dispatch' && can('samples:write')) ||
+    (binScope === 'order_management' && (can('orders:write') || can('dispatch:write'))) ||
+    (binScope === 'excel_manager' && can('excel:import'))
   const canPurge = can('recycle_bin:delete_permanent')
 
   const [statusTab, setStatusTab] = useState('deleted') // deleted | all
@@ -48,6 +61,7 @@ export default function RecycleBinPanel({ onRestored, onCountChange }) {
       const res = await apiFetchRecycleBin({
         q: q.trim() || undefined,
         section: sectionFilter || undefined,
+        binScope: binScope || undefined,
         year: yearFilter || undefined,
         month: monthFilter || undefined,
         status: statusTab,
@@ -63,7 +77,7 @@ export default function RecycleBinPanel({ onRestored, onCountChange }) {
     } finally {
       setLoading(false)
     }
-  }, [isOnline, canRead, q, sectionFilter, yearFilter, monthFilter, statusTab, showToast, onCountChange])
+  }, [isOnline, canRead, binScope, q, sectionFilter, yearFilter, monthFilter, statusTab, showToast, onCountChange])
 
   useEffect(() => {
     const t = setTimeout(loadBin, 150)
@@ -74,7 +88,7 @@ export default function RecycleBinPanel({ onRestored, onCountChange }) {
     if (!canRestore || busy) return
     setBusy(true)
     try {
-      const res = await apiRestoreRecycleBinItem(item.id)
+      const res = await apiRestoreRecycleBinItem(item.id, binScope)
       showToast(res.message || `Restored ${item.item_name}`)
       await loadBin()
       onRestored?.()
@@ -89,7 +103,7 @@ export default function RecycleBinPanel({ onRestored, onCountChange }) {
     if (!canRestore || busy) return
     setBusy(true)
     try {
-      const res = await apiRestoreAllRecycleBin(onlyIds)
+      const res = await apiRestoreAllRecycleBin(onlyIds, binScope)
       const errSuffix = res.errors?.length ? ` (${res.errors.length} skipped)` : ''
       showToast(`Restored ${res.restored_count} item(s)${errSuffix}`)
       await loadBin()
@@ -104,7 +118,7 @@ export default function RecycleBinPanel({ onRestored, onCountChange }) {
 
   const handlePurgeOne = async () => {
     if (!confirmItem || !canPurge) return
-    await apiDeletePermanentRecycleBinItem(confirmItem.id)
+    await apiDeletePermanentRecycleBinItem(confirmItem.id, binScope)
     showToast(`Permanently deleted "${confirmItem.item_name}"`)
     setConfirmItem(null)
     await loadBin()
@@ -112,7 +126,7 @@ export default function RecycleBinPanel({ onRestored, onCountChange }) {
 
   const handleBulkPurge = async () => {
     if (!selectedIds.length || !canPurge) return
-    const res = await apiBulkDeletePermanentRecycleBin(selectedIds)
+    const res = await apiBulkDeletePermanentRecycleBin(selectedIds, binScope)
     showToast(`Permanently deleted ${res.purged_count} item(s)`)
     setConfirmBulkPurge(false)
     await loadBin()
@@ -120,7 +134,7 @@ export default function RecycleBinPanel({ onRestored, onCountChange }) {
 
   const handleEmptyAll = async () => {
     if (!canPurge) return
-    const res = await apiEmptyRecycleBin()
+    const res = await apiEmptyRecycleBin(binScope)
     showToast(`Recycle Bin emptied (${res.purged_count} item(s) permanently deleted)`)
     setConfirmEmptyAll(false)
     await loadBin()
@@ -235,7 +249,8 @@ export default function RecycleBinPanel({ onRestored, onCountChange }) {
           </div>
 
           <p className="text-[11.5px] text-slate-500">
-            Items stay in Recently Deleted for <strong>30 days</strong> with photos and data intact before automatic permanent removal.
+            {title ? <strong className="mr-1.5 text-slate-800">{title} —</strong> : null}
+            Items stay in this independent Recycle Bin for <strong>30 days</strong> with photos and data intact before automatic permanent removal.
             {!canPurge && ' Only Afzal (Owner/Admin) can permanently delete records.'}
           </p>
         </div>

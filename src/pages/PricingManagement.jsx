@@ -1,16 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ArrowDown, ArrowUp, Columns3, Download, History, IndianRupee, Loader2, Pencil, Plus, RotateCcw, Save, Search, Trash2 } from 'lucide-react'
+import { ArrowUpDown, Columns3, Download, History, IndianRupee, Loader2, Pencil, Plus, RotateCcw, Save, Search, Trash2 } from 'lucide-react'
 import {
   apiCreatePricing,
   apiDeletePricing,
   apiDownloadPricingExport,
   apiFetchPricing,
   apiFetchRemarksBatch,
-  apiSaveCustomFields,
   apiUpdatePricing,
 } from '../lib/api.js'
 import { useUnsavedChanges } from '../lib/navigation.jsx'
 import { fmtDate, fmtDateTime, fmtINR, todayISO, useStore } from '../lib/store.jsx'
+import { AddColumnButton, DynamicCellInput, DynamicColumnManagerModal, DynamicFormFields, ResizableTh, useModuleColumns } from '../components/DynamicColumns.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
 import { RemarksButton, RemarksModal } from '../components/RemarksPanel.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
@@ -49,9 +49,10 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
   const isOnline = backend?.status === 'online'
   const canRead = can('pricing:read')
   const canWrite = can('pricing:write')
+  const pricingCols = useModuleColumns('pricing_records')
+  const customCols = pricingCols.columns
 
   const [items, setItems] = useState([])
-  const [customCols, setCustomCols] = useState([])
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [formOpen, setFormOpen] = useState(false)
@@ -59,22 +60,21 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
   const [existingForModel, setExistingForModel] = useState([])
   const [dirty, setDirty] = useState(false)
 
-  // Filters
+  // Filters & sorting
   const [q, setQ] = useState(initialModelNo || '')
   const [factoryFilter, setFactoryFilter] = useState('')
   const [workTypeFilter, setWorkTypeFilter] = useState('')
   const [unitFilter, setUnitFilter] = useState('All')
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
+  const [sortBy, setSortBy] = useState('')
+  const [sortDir, setSortDir] = useState('asc')
 
   const [historyTarget, setHistoryTarget] = useState(null)
   const [remarkTarget, setRemarkTarget] = useState(null)
   const [remarkCounts, setRemarkCounts] = useState({})
   const [confirmDelete, setConfirmDelete] = useState(null)
   const [colModalOpen, setColModalOpen] = useState(false)
-  const [colDrafts, setColDrafts] = useState([])
-  const [newColLabel, setNewColLabel] = useState('')
-  const [newColType, setNewColType] = useState('text')
   const [exporting, setExporting] = useState(false)
 
   useUnsavedChanges(formOpen && dirty, 'Pricing Management')
@@ -93,7 +93,9 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
       })
       const list = res.items || []
       setItems(list)
-      setCustomCols(res.custom_columns || [])
+      if (res.custom_columns) pricingCols.setColumns(res.custom_columns)
+      if (res.custom_widths) pricingCols.setWidths(res.custom_widths)
+      if (res.column_order) pricingCols.setColumnOrder(res.column_order)
       if (list.length) {
         apiFetchRemarksBatch('pricing', list.map((x) => x.id))
           .then((b) => setRemarkCounts(b.counts || {}))
@@ -106,12 +108,30 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
     } finally {
       setLoading(false)
     }
-  }, [isOnline, canRead, q, factoryFilter, workTypeFilter, unitFilter, fromDate, toDate, showToast])
+  }, [isOnline, canRead, q, factoryFilter, workTypeFilter, unitFilter, fromDate, toDate, showToast]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const t = setTimeout(loadData, 150)
     return () => clearTimeout(t)
   }, [loadData])
+
+  const sortedItems = useMemo(() => {
+    if (!sortBy) return items
+    const mult = sortDir === 'desc' ? -1 : 1
+    return [...items].sort((a, b) => {
+      const va = sortBy.startsWith('ext:') ? (a.extra_cols?.[sortBy.slice(4)] ?? '') : (a[sortBy] ?? '')
+      const vb = sortBy.startsWith('ext:') ? (b.extra_cols?.[sortBy.slice(4)] ?? '') : (b[sortBy] ?? '')
+      const na = Number(va)
+      const nb = Number(vb)
+      if (va !== '' && vb !== '' && Number.isFinite(na) && Number.isFinite(nb)) return (na - nb) * mult
+      return String(va).localeCompare(String(vb)) * mult
+    })
+  }, [items, sortBy, sortDir])
+
+  const toggleSort = (key) => {
+    if (sortBy === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    else { setSortBy(key); setSortDir('asc') }
+  }
 
   const stats = useMemo(() => {
     const models = new Set(items.map((i) => i.model_no).filter(Boolean)).size
@@ -203,9 +223,7 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
               {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Export Excel (with Images)
             </button>
             {canWrite && (
-              <button type="button" className={btnGhost} onClick={() => { setColDrafts(customCols.map((c) => ({ ...c }))); setColModalOpen(true) }}>
-                <Columns3 size={14} /> Custom Fields
-              </button>
+              <AddColumnButton count={customCols.length} onClick={() => setColModalOpen(true)} />
             )}
             {canWrite && (
               <button
@@ -270,12 +288,24 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
                   <th>Work Type</th>
                   <th>Date</th>
                   <th>Remarks</th>
-                  {customCols.map((c) => <th key={c.key}>{c.label}</th>)}
+                  {customCols.map((c) => (
+                    <ResizableTh
+                      key={c.key}
+                      colKey={c.key}
+                      width={pricingCols.widthOf(c.key, 145)}
+                      onResize={canWrite ? pricingCols.saveWidth : undefined}
+                    >
+                      <button type="button" onClick={() => toggleSort(`ext:${c.key}`)} className="inline-flex items-center gap-1 hover:text-orange-700">
+                        <span>{c.label}</span>
+                        <ArrowUpDown size={11} className={sortBy === `ext:${c.key}` ? 'text-orange-600' : 'text-slate-400'} />
+                      </button>
+                    </ResizableTh>
+                  ))}
                   <th className="!text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {items.map((r) => (
+                {sortedItems.map((r) => (
                   <tr key={r.id}>
                     <td className="font-mono text-[11px] font-bold text-slate-900">{r.pricing_code}</td>
                     <td>
@@ -297,7 +327,18 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
                     <td className="whitespace-nowrap font-mono text-[11.5px]">{fmtDate(r.price_date)}</td>
                     <td className="max-w-[180px] truncate">{r.remarks || '—'}</td>
                     {customCols.map((c) => (
-                      <td key={c.key} className="max-w-[140px] truncate">{r.extra_cols?.[c.key] ?? '—'}</td>
+                      <td key={c.key}>
+                        <DynamicCellInput
+                          column={c}
+                          value={r.extra_cols?.[c.key] ?? ''}
+                          disabled={!canWrite}
+                          onSave={async (v) => {
+                            setItems((prev) => prev.map((x) => (x.id === r.id ? { ...x, extra_cols: { ...(x.extra_cols || {}), [c.key]: v } } : x)))
+                            await pricingCols.updateCell(r.id, c.key, v)
+                          }}
+                          onUploadImage={pricingCols.uploadImage}
+                        />
+                      </td>
                     ))}
                     <td className="!text-right">
                       <span className="inline-flex items-center gap-1">
@@ -422,19 +463,15 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
               <input className={inputCls} value={form.remarks} onChange={(e) => { setDirty(true); setForm({ ...form, remarks: e.target.value }) }} />
             </Field>
 
-            {customCols.map((c) => (
-              <Field key={c.key} label={c.label}>
-                <input
-                  type={c.type === 'date' ? 'date' : c.type === 'number' ? 'number' : 'text'}
-                  className={inputCls}
-                  value={form.extra_cols?.[c.key] ?? ''}
-                  onChange={(e) => {
-                    setDirty(true)
-                    setForm((p) => ({ ...p, extra_cols: { ...(p.extra_cols || {}), [c.key]: e.target.value } }))
-                  }}
-                />
-              </Field>
-            ))}
+            <DynamicFormFields
+              columns={customCols}
+              values={form.extra_cols || {}}
+              onChange={(k, v) => {
+                setDirty(true)
+                setForm((p) => ({ ...p, extra_cols: { ...(p.extra_cols || {}), [k]: v } }))
+              }}
+              onUploadImage={pricingCols.uploadImage}
+            />
 
             <div className="sm:col-span-2 flex justify-end gap-2 border-t border-slate-200 pt-3">
               <button type="button" className={btnGhost} onClick={() => setFormOpen(false)}>Cancel</button>
@@ -478,64 +515,14 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
         title={remarkTarget ? `Pricing Remarks · ${remarkTarget.pricing_code}` : ''}
       />
 
-      {colModalOpen && (
-        <Modal title="Custom Columns · Pricing Management" sub="Add, rename, reorder, change types, or remove columns (removed columns move to Recycle Bin)." onClose={() => setColModalOpen(false)}>
-          <div className="space-y-4">
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault()
-                if (!newColLabel.trim()) return
-                const key = newColLabel.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || `col_${Date.now()}`
-                const next = [...colDrafts, { key, label: newColLabel.trim(), type: newColType }]
-                setColDrafts(next)
-                await handleSaveCols(next)
-                setNewColLabel('')
-              }}
-              className="flex flex-wrap items-end gap-2"
-            >
-              <Field label="Field Name *" className="min-w-[160px] flex-1">
-                <input required className={inputCls} value={newColLabel} onChange={(e) => setNewColLabel(e.target.value)} placeholder="e.g. GST %, MOQ" />
-              </Field>
-              <Field label="Type">
-                <select className={inputCls} value={newColType} onChange={(e) => setNewColType(e.target.value)}>
-                  <option value="text">Text</option>
-                  <option value="number">Number</option>
-                  <option value="date">Date</option>
-                  <option value="currency">Currency</option>
-                  <option value="multiline">Multi-line</option>
-                </select>
-              </Field>
-              <button type="submit" className={btnPrimary}><Plus size={14} /> Add</button>
-            </form>
-            <div className="space-y-2 border-t border-slate-100 pt-3">
-              {colDrafts.map((c, idx) => (
-                <div key={c.key} className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[12px]">
-                  <div className="flex gap-1">
-                    <button type="button" disabled={idx === 0} onClick={() => { const n = [...colDrafts]; [n[idx - 1], n[idx]] = [n[idx], n[idx - 1]]; setColDrafts(n) }} className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white disabled:opacity-35"><ArrowUp size={12} /></button>
-                    <button type="button" disabled={idx === colDrafts.length - 1} onClick={() => { const n = [...colDrafts]; [n[idx + 1], n[idx]] = [n[idx], n[idx + 1]]; setColDrafts(n) }} className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white disabled:opacity-35"><ArrowDown size={12} /></button>
-                  </div>
-                  <input className="inp !h-8 min-w-[120px] flex-1 !bg-white !text-[12px]" value={c.label} onChange={(e) => setColDrafts((p) => p.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))} />
-                  <select className="inp !h-8 !w-auto !bg-white !text-[12px]" value={c.type || 'text'} onChange={(e) => setColDrafts((p) => p.map((x, i) => (i === idx ? { ...x, type: e.target.value } : x)))}>
-                    <option value="text">Text</option>
-                    <option value="number">Number</option>
-                    <option value="date">Date</option>
-                    <option value="currency">Currency</option>
-                    <option value="multiline">Multi-line</option>
-                  </select>
-                  <button type="button" className={btnSmall} onClick={() => setColDrafts((p) => p.filter((_, i) => i !== idx))}>
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              ))}
-              {!colDrafts.length && <p className="text-[12px] text-slate-500">No custom columns added yet.</p>}
-            </div>
-            <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
-              <button type="button" className={btnGhost} onClick={() => setColModalOpen(false)}>Close</button>
-              <button type="button" className={btnPrimary} onClick={async () => { await handleSaveCols(colDrafts); setColModalOpen(false) }}>Save Columns</button>
-            </div>
-          </div>
-        </Modal>
-      )}
+      <DynamicColumnManagerModal
+        open={colModalOpen}
+        title="Custom Columns · Pricing Management"
+        sub="Independent unlimited columns for Pricing Management."
+        columns={customCols}
+        onSave={pricingCols.saveColumns}
+        onClose={() => setColModalOpen(false)}
+      />
 
       {confirmDelete && (
         <ConfirmDialog

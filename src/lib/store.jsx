@@ -154,6 +154,11 @@ function normalizeApiOrder(o) {
     deliveryDate: o.delivery_date || '',
     notes: o.notes || '',
     remarks: o.remarks || o.notes || '',
+    extra_cols: o.extra_cols && typeof o.extra_cols === 'object' ? o.extra_cols : {},
+    tracing_extra_cols: o.tracing_extra_cols && typeof o.tracing_extra_cols === 'object' ? o.tracing_extra_cols : {},
+    image_config: o.image_config && typeof o.image_config === 'object' ? o.image_config : {},
+    model_image_url: o.model_image_url || '',
+    model_photos: Array.isArray(o.model_photos) ? o.model_photos : [],
     createdByName: o.created_by_name || '',
     fromBackend: true,
   }
@@ -169,6 +174,7 @@ function normalizeApiDispatch(d) {
     date: d.dispatch_date || '',
     by: d.by || '',
     note: d.note || '',
+    extra_cols: d.extra_cols && typeof d.extra_cols === 'object' ? d.extra_cols : {},
     fromBackend: true,
   }
 }
@@ -189,6 +195,7 @@ function normalizeApiAllocation(a) {
     availabilityStatus: a.availability_status || 'Unregistered',
     note: a.note || '',
     remarks: a.remarks || a.note || '',
+    extra_cols: a.extra_cols && typeof a.extra_cols === 'object' ? a.extra_cols : {},
     status: a.status || 'Pending',
     requestedBy: a.requested_by_uid || '',
     requestedByName: a.requested_by_name || '',
@@ -763,6 +770,7 @@ export function StoreProvider({ children }) {
           delivery_date: fields.deliveryDate || '',
           notes: fields.notes || '',
           remarks: fields.remarks || fields.notes || '',
+          extra_cols: fields.extra_cols && typeof fields.extra_cols === 'object' ? fields.extra_cols : {},
         })
         const created = normalizeApiOrder(res.order)
         patch((d) => {
@@ -799,6 +807,9 @@ export function StoreProvider({ children }) {
         deliveryDate: 'delivery_date',
         notes: 'notes',
         remarks: 'remarks',
+        extra_cols: 'extra_cols',
+        tracing_extra_cols: 'tracing_extra_cols',
+        image_config: 'image_config',
       }
       for (const [k, v] of Object.entries(fields || {})) {
         if (v === undefined) continue
@@ -831,7 +842,7 @@ export function StoreProvider({ children }) {
         log(d, currentUser, 'Order deleted', `${id} · ${o?.modelNo || ''}`)
       }, 'Order deleted')
     },
-    async addDispatch(orderId, qty, date, note) {
+    async addDispatch(orderId, qty, date, note, extraCols = {}) {
       const order = db.orders.find((o) => o.id === orderId)
       const u = orderUnit(order)
       const already = dispatchedQty(orderId, db.dispatches)
@@ -845,6 +856,7 @@ export function StoreProvider({ children }) {
             qty: Number(qty),
             dispatch_date: date || todayISO(),
             note: note || '',
+            extra_cols: extraCols && typeof extraCols === 'object' ? extraCols : {},
           })
           const created = normalizeApiDispatch(res.dispatch)
           patch((d) => {
@@ -857,7 +869,7 @@ export function StoreProvider({ children }) {
         }
       }
       patch((d) => {
-        d.dispatches.unshift({ id: uid('d'), orderId, qty: Number(qty), date: date || todayISO(), by: currentUser?.name || '', note: note || '' })
+        d.dispatches.unshift({ id: uid('d'), orderId, qty: Number(qty), date: date || todayISO(), by: currentUser?.name || '', note: note || '', extra_cols: extraCols && typeof extraCols === 'object' ? extraCols : {} })
         log(d, currentUser, 'Dispatch recorded', `${orderId} · ${order.modelNo} · ${qty} ${u}`)
       }, `Dispatch recorded for ${orderId}`)
       return ''

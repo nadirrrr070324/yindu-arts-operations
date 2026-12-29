@@ -15,6 +15,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  GripVertical,
   Loader2,
   MessageSquareText,
   PackagePlus,
@@ -47,8 +48,10 @@ import {
   apiUpdateMonthlyRow,
   apiUpdateMonthlySheet,
   apiUpdateSentEntry,
+  apiUploadCustomFieldImage,
 } from '../lib/api.js'
 import { todayISO, useStore } from '../lib/store.jsx'
+import { DynamicCellInput, ResizableTh } from './DynamicColumns.jsx'
 import { AiImageSearchModal } from './ModelPicker.jsx'
 import { RemarksButton, RemarksModal } from './RemarksPanel.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, btnGhost, btnPrimary, btnSmall, inputCls } from './ui.jsx'
@@ -63,16 +66,20 @@ const UNIT_PRESETS = ['pcs', 'pairs', 'meters', 'sets', 'kg', 'g', 'roll', 'yard
 const COL_TYPE_OPTIONS = [
   { value: 'text', label: 'Text' },
   { value: 'number', label: 'Number' },
-  { value: 'currency', label: 'Currency (₹)' },
   { value: 'date', label: 'Date' },
-  { value: 'select', label: 'Select' },
+  { value: 'quantity', label: 'Quantity' },
+  { value: 'currency', label: 'Price / Currency (₹)' },
+  { value: 'dropdown', label: 'Dropdown' },
+  { value: 'checkbox', label: 'Checkbox' },
+  { value: 'image', label: 'Image' },
+  { value: 'remarks', label: 'Remarks' },
   { value: 'multiline', label: 'Multi-line Text' },
 ]
 
 function formatShortDDMM(iso) {
   if (!iso) return ''
   const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})/)
-  return m ? `${m[3]}/${m[2]}` : String(iso)
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : String(iso)
 }
 
 function formatQty(v) {
@@ -139,7 +146,11 @@ export default function MonthlyOrderManager({ go, refreshToken = 0, onMovedToBin
   const [colModalOpen, setColModalOpen] = useState(false)
   const [newColLabel, setNewColLabel] = useState('')
   const [newColType, setNewColType] = useState('text')
+  const [newColOptions, setNewColOptions] = useState('')
   const [colDrafts, setColDrafts] = useState([])
+  const [colDragIdx, setColDragIdx] = useState(-1)
+  const [headerDragKey, setHeaderDragKey] = useState('')
+  const [confirmColDeleteIdx, setConfirmColDeleteIdx] = useState(-1)
   const [confirmDeleteSheet, setConfirmDeleteSheet] = useState(null)
   const [aiRowTarget, setAiRowTarget] = useState(null)
   const [sentModalRow, setSentModalRow] = useState(null)
@@ -432,23 +443,31 @@ export default function MonthlyOrderManager({ go, refreshToken = 0, onMovedToBin
   }
 
   const openColumnManager = () => {
-    setColDrafts((activeSheet?.columns || []).map((c) => ({ ...c })))
+    setColDrafts((activeSheet?.columns || []).map((c) => ({ ...c, optionsText: Array.isArray(c.options) ? c.options.join(', ') : '' })))
     setColModalOpen(true)
   }
 
   const saveColumns = async (nextCols) => {
     if (!activeSheet) return
+    const cleaned = nextCols.map((c) => {
+      const out = { ...c }
+      if (out.type === 'dropdown' && out.optionsText !== undefined) {
+        out.options = String(out.optionsText || '').split(',').map((x) => x.trim()).filter(Boolean)
+      }
+      delete out.optionsText
+      return out
+    })
     const prevCount = (activeSheet.columns || []).length
     try {
       const res = await apiUpdateMonthlySheet(activeSheet.id, {
-        columns: nextCols,
+        columns: cleaned,
         expected_version: activeSheet.version,
       })
       setActiveSheet(res.sheet)
-      setColDrafts((res.sheet.columns || []).map((c) => ({ ...c })))
-      if (nextCols.length < prevCount) {
+      setColDrafts((res.sheet.columns || []).map((c) => ({ ...c, optionsText: Array.isArray(c.options) ? c.options.join(', ') : '' })))
+      if (cleaned.length < prevCount) {
         onMovedToBin?.()
-        showToast('Columns saved (removed column moved to Recycle Bin with its data)')
+        showToast('Columns saved (removed column moved to Excel Manager Recycle Bin)')
       } else {
         showToast('Columns updated and saved to database')
       }
@@ -457,16 +476,43 @@ export default function MonthlyOrderManager({ go, refreshToken = 0, onMovedToBin
     }
   }
 
+  const handleResizeColumn = async (colKey, widthPx) => {
+    if (!activeSheet || !canEdit) return
+    const nextCols = (activeSheet.columns || []).map((c) => (c.key === colKey ? { ...c, width: widthPx } : c))
+    setActiveSheet((prev) => (prev ? { ...prev, columns: nextCols } : prev))
+    try {
+      const res = await apiUpdateMonthlySheet(activeSheet.id, { columns: nextCols })
+      setActiveSheet(res.sheet)
+    } catch { /* ignore transient */ }
+  }
+
+  const handleReorderHeaderColumns = async (fromKey, toKey) => {
+    if (!activeSheet || !canEdit || !fromKey || !toKey || fromKey === toKey) return
+    const cur = [...(activeSheet.columns || [])]
+    const fromIdx = cur.findIndex((c) => c.key === fromKey)
+    const toIdx = cur.findIndex((c) => c.key === toKey)
+    if (fromIdx < 0 || toIdx < 0) return
+    const [moved] = cur.splice(fromIdx, 1)
+    cur.splice(toIdx, 0, moved)
+    await saveColumns(cur)
+  }
+
   const addDynamicColumn = async (e) => {
     e.preventDefault()
     if (!activeSheet || !newColLabel.trim()) return
-    const key = newColLabel.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || `col_${Date.now()}`
-    if (colDrafts.some((c) => c.key === key)) {
-      return showToast('A column with that name already exists.')
+    const clean = newColLabel.trim()
+    if (colDrafts.some((c) => String(c.label || '').trim().toLowerCase() === clean.toLowerCase())) {
+      return showToast('A column with that name already exists in this sheet.')
     }
-    const nextCols = [...colDrafts, { key, label: newColLabel.trim(), type: newColType, is_standard: false }]
+    const key = clean.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || `col_${Date.now()}`
+    const opts = newColType === 'dropdown' ? newColOptions.split(',').map((s) => s.trim()).filter(Boolean) : []
+    const nextCols = [
+      ...colDrafts,
+      { key, label: clean, type: newColType, is_standard: false, ...(opts.length ? { options: opts, optionsText: opts.join(', ') } : {}) },
+    ]
     await saveColumns(nextCols)
     setNewColLabel('')
+    setNewColOptions('')
   }
 
   const moveColumnDraft = (idx, delta) => {
@@ -831,8 +877,8 @@ export default function MonthlyOrderManager({ go, refreshToken = 0, onMovedToBin
                       </button>
                     )}
                     {canEdit && (
-                      <button type="button" className={btnSmall} onClick={openColumnManager}>
-                        <Columns3 size={13} /> Columns ({sheetColumns.length})
+                      <button type="button" className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-orange-200 bg-orange-50 px-2.5 text-[11.5px] font-semibold text-orange-700 hover:bg-orange-100" onClick={openColumnManager}>
+                        <Plus size={13} /> Add Column ({sheetColumns.length})
                       </button>
                     )}
                     {canEdit && viewMode === 'sheet' && (
@@ -976,24 +1022,38 @@ export default function MonthlyOrderManager({ go, refreshToken = 0, onMovedToBin
                           </th>
                           <th scope="col" className="w-10">#</th>
                           {sheetColumns.map((col) => {
-                            const sortable = ['entry_date', 'model_no', 'order_date', 'material_dispatch_date', 'delivery_date', 'factory_pax', 'costing_by'].includes(col.key)
-                            const widthCls =
-                              col.type === 'image' ? 'w-20'
-                                : col.type === 'sent_pcs' ? 'min-w-[205px]'
-                                : col.type === 'remarks' ? 'min-w-[230px]'
-                                : col.key === 'delivery_date' ? 'min-w-[155px]'
-                                : col.key === 'model_no' ? 'min-w-[175px]'
-                                : 'min-w-[140px]'
-                            if (sortable) {
-                              return <SortableTh key={col.key} label={col.label} field={col.key} sortBy={sortBy} sortDir={sortDir} onSort={toggleSort} className={widthCls} />
-                            }
+                            const fallbackW =
+                              col.type === 'image' ? 92
+                                : col.type === 'sent_pcs' ? 210
+                                : col.type === 'remarks' ? 230
+                                : col.key === 'delivery_date' ? 155
+                                : col.key === 'model_no' ? 175
+                                : 145
                             return (
-                              <th scope="col" key={col.key} className={widthCls}>
-                                <span>{col.label}</span>
-                                {!col.is_standard && (
-                                  <span className="ml-1 font-mono text-[9.5px] font-normal text-slate-400">({col.type})</span>
-                                )}
-                              </th>
+                              <ResizableTh
+                                key={col.key}
+                                colKey={col.key}
+                                width={col.width || fallbackW}
+                                onResize={canEdit ? handleResizeColumn : undefined}
+                                draggable={canEdit}
+                                onDragStart={() => setHeaderDragKey(col.key)}
+                                onDragOver={(e) => { if (canEdit) e.preventDefault() }}
+                                onDrop={() => {
+                                  if (headerDragKey && headerDragKey !== col.key) handleReorderHeaderColumns(headerDragKey, col.key)
+                                  setHeaderDragKey('')
+                                }}
+                              >
+                                <div className="flex items-center gap-1">
+                                  {canEdit && <GripVertical size={11} className="shrink-0 text-slate-300" />}
+                                  <button type="button" onClick={() => toggleSort(col.key)} className="inline-flex items-center gap-1 truncate hover:text-orange-700">
+                                    <span className="truncate">{col.label}</span>
+                                    <ArrowUpDown size={11} className={sortBy === col.key ? 'shrink-0 text-orange-600' : 'shrink-0 text-slate-400'} />
+                                  </button>
+                                  {!col.is_standard && (
+                                    <span className="ml-0.5 font-mono text-[9px] font-normal text-slate-400">({col.type})</span>
+                                  )}
+                                </div>
+                              </ResizableTh>
                             )
                           })}
                           {canEdit && (
@@ -1196,13 +1256,29 @@ export default function MonthlyOrderManager({ go, refreshToken = 0, onMovedToBin
                 </select>
               </Field>
               <button type="submit" className={btnPrimary}><Plus size={14} /> Add Column</button>
+              {newColType === 'dropdown' && (
+                <Field label="Dropdown Options (comma-separated)" className="w-full">
+                  <input className={inputCls} value={newColOptions} onChange={(e) => setNewColOptions(e.target.value)} placeholder="e.g. Urgent, Normal, Hold" />
+                </Field>
+              )}
             </form>
 
             <div className="max-h-[50vh] space-y-2 overflow-y-auto border-t border-slate-100 pt-3 pr-1">
               {colDrafts.map((c, idx) => {
-                const lockedType = c.type === 'image' || c.type === 'sent_pcs' || c.type === 'remarks'
+                const lockedType = c.is_standard && (c.type === 'image' || c.type === 'sent_pcs' || c.type === 'remarks')
                 return (
-                  <div key={c.key} className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+                  <div
+                    key={c.key}
+                    draggable
+                    onDragStart={() => setColDragIdx(idx)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => {
+                      if (colDragIdx >= 0 && colDragIdx !== idx) moveColumnDraft(colDragIdx, idx - colDragIdx)
+                      setColDragIdx(-1)
+                    }}
+                    className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2"
+                  >
+                    <GripVertical size={14} className="cursor-grab text-slate-400" />
                     <div className="flex items-center gap-1">
                       <button type="button" disabled={idx === 0} onClick={() => moveColumnDraft(idx, -1)} className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 disabled:opacity-35">
                         <ArrowUp size={12} />
@@ -1227,15 +1303,33 @@ export default function MonthlyOrderManager({ go, refreshToken = 0, onMovedToBin
                         {COL_TYPE_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
                       </select>
                     )}
+                    <input
+                      type="number"
+                      min="72"
+                      max="700"
+                      title="Column width (px)"
+                      placeholder="px"
+                      className="inp !h-8 !w-20 !bg-white font-mono !text-[11.5px]"
+                      value={c.width || ''}
+                      onChange={(e) => setColDrafts((prev) => prev.map((x, i) => (i === idx ? { ...x, width: e.target.value ? Number(e.target.value) : undefined } : x)))}
+                    />
                     <Badge tone={c.is_standard ? 'blue' : 'clay'}>{c.is_standard ? 'Built-in' : 'Custom'}</Badge>
                     <button
                       type="button"
                       className={`${btnSmall} hover:!border-rose-300 hover:!bg-rose-50 hover:!text-rose-700`}
-                      onClick={() => setColDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                      onClick={() => setConfirmColDeleteIdx(idx)}
                       title="Delete column (moves to Recycle Bin)"
                     >
                       <Trash2 size={12} />
                     </button>
+                    {c.type === 'dropdown' && (
+                      <input
+                        className="inp !h-8 w-full !bg-white !text-[11.5px]"
+                        value={c.optionsText ?? (Array.isArray(c.options) ? c.options.join(', ') : '')}
+                        onChange={(e) => setColDrafts((prev) => prev.map((x, i) => (i === idx ? { ...x, optionsText: e.target.value } : x)))}
+                        placeholder="Dropdown options separated by commas…"
+                      />
+                    )}
                   </div>
                 )
               })}
@@ -1300,6 +1394,19 @@ export default function MonthlyOrderManager({ go, refreshToken = 0, onMovedToBin
         defaultType={remarkTarget?.defaultType || 'general'}
         title={remarkTarget?.title}
       />
+
+      {confirmColDeleteIdx >= 0 && colDrafts[confirmColDeleteIdx] && (
+        <ConfirmDialog
+          title={`Delete column "${colDrafts[confirmColDeleteIdx].label}"?`}
+          message="This column and all its values will be moved to the Excel Manager Recycle Bin when you save. You can restore it within 30 days."
+          confirmLabel="Remove Column"
+          onConfirm={() => {
+            setColDrafts((prev) => prev.filter((_, i) => i !== confirmColDeleteIdx))
+            setConfirmColDeleteIdx(-1)
+          }}
+          onClose={() => setConfirmColDeleteIdx(-1)}
+        />
+      )}
 
       {confirmDeleteSheet && (
         <ConfirmDialog
@@ -1583,7 +1690,7 @@ function MonthlyRowTr({
     const key = col.key
     const ctype = col.type || 'text'
 
-    if (key === 'image_url' || ctype === 'image') {
+    if (key === 'image_url' || (col.is_standard && ctype === 'image')) {
       return draft.image_url ? (
         <button type="button" onClick={onOpenModel} className="block h-11 w-12 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 p-0.5 hover:border-orange-400">
           <img src={draft.image_url} alt={draft.model_no} loading="lazy" decoding="async" className="h-full w-full object-contain" />
@@ -1702,32 +1809,17 @@ function MonthlyRowTr({
       )
     }
 
-    // Custom / dynamic column
-    const val = draft.extra_cols?.[key] ?? ''
-    if (ctype === 'multiline') {
-      return (
-        <textarea
-          rows={1}
-          disabled={!canEdit}
-          className="inp !min-h-[32px] !py-1 !text-[12px]"
-          value={val}
-          onChange={(e) => setDraft({ ...draft, extra_cols: { ...(draft.extra_cols || {}), [key]: e.target.value } })}
-          onBlur={() => commitExtra(key, draft.extra_cols?.[key] ?? '')}
-          placeholder={col.label}
-        />
-      )
-    }
-    const inputType = ctype === 'date' ? 'date' : (ctype === 'number' || ctype === 'currency') ? 'number' : 'text'
+    // Custom / dynamic column (supports all 10 field types including image, checkbox, dropdown, quantity, currency, remarks)
     return (
-      <input
-        type={inputType}
-        step={inputType === 'number' ? 'any' : undefined}
+      <DynamicCellInput
+        column={col}
+        value={draft.extra_cols?.[key] ?? ''}
         disabled={!canEdit}
-        className={`inp !h-8 !text-[12px] ${inputType === 'number' ? 'font-mono' : ''}`}
-        value={val}
-        onChange={(e) => setDraft({ ...draft, extra_cols: { ...(draft.extra_cols || {}), [key]: e.target.value } })}
-        onBlur={() => commitExtra(key, draft.extra_cols?.[key] ?? '')}
-        placeholder={col.label}
+        onSave={(nextVal) => commitExtra(key, nextVal)}
+        onUploadImage={async (file) => {
+          const res = await apiUploadCustomFieldImage('excel_records', file)
+          return res?.url || ''
+        }}
       />
     )
   }

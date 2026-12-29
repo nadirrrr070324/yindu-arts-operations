@@ -231,6 +231,7 @@ export function normalizeApiModel(m) {
     cost: Number(m.cost || 0),
     description: m.description || '',
     remarks: m.remarks || '',
+    extra_cols: m.extra_cols && typeof m.extra_cols === 'object' ? m.extra_cols : {},
     aiMetadata: m.ai_metadata && typeof m.ai_metadata === 'object' ? m.ai_metadata : {},
     photos: fulls.length ? fulls : thumbs.length ? thumbs : ['/yindu-arts-logo.png'],
     fullPhotos: fulls.length ? fulls : thumbs.length ? thumbs : ['/yindu-arts-logo.png'],
@@ -1193,19 +1194,128 @@ export async function apiTriggerEmbedMissing(limit = 500) {
 }
 
 // ---------------------------------------------------------------------------
-// Custom Fields Config (Sample Dispatched & Pricing Management)
+// Universal Independent Custom Fields Config (ALL Modules)
 // ---------------------------------------------------------------------------
 
 export async function apiGetCustomFields(moduleKey) {
   return request(`/api/custom-fields/${encodeURIComponent(moduleKey)}`)
 }
 
-export async function apiSaveCustomFields(moduleKey, columns) {
+export async function apiSaveCustomFields(moduleKey, columns, extra = {}) {
   return request(`/api/custom-fields/${encodeURIComponent(moduleKey)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ columns }),
+    body: JSON.stringify({ columns, ...extra }),
   })
+}
+
+export async function apiSaveCustomFieldWidths(moduleKey, widths) {
+  return request(`/api/custom-fields/${encodeURIComponent(moduleKey)}/widths`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ widths }),
+  })
+}
+
+export async function apiSaveCustomFieldOrder(moduleKey, columnOrder) {
+  return request(`/api/custom-fields/${encodeURIComponent(moduleKey)}/order`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ column_order: columnOrder }),
+  })
+}
+
+export async function apiUploadCustomFieldImage(moduleKey, file) {
+  const fd = new FormData()
+  fd.append('file', file)
+  const res = await request(`/api/custom-fields/${encodeURIComponent(moduleKey)}/upload-image`, {
+    method: 'POST',
+    body: fd,
+  })
+  return { ...res, url: res?.url ? resolveMediaUrl(res.url) : '' }
+}
+
+export async function apiUpdateCustomFieldCell(moduleKey, recordId, key, value) {
+  return request(`/api/custom-fields/${encodeURIComponent(moduleKey)}/record/${encodeURIComponent(recordId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key, value }),
+  })
+}
+
+export async function apiUploadOrderImages(orderRef, files = []) {
+  const fd = new FormData()
+  for (const f of files) fd.append('files', f)
+  const res = await request(`/api/orders/${encodeURIComponent(orderRef)}/images`, {
+    method: 'POST',
+    body: fd,
+  })
+  if (res?.order?.model_image_url) res.order.model_image_url = resolveMediaUrl(res.order.model_image_url)
+  return res
+}
+
+export async function apiDeleteOrderImage(orderRef, imgIdx) {
+  return request(`/api/orders/${encodeURIComponent(orderRef)}/images/${encodeURIComponent(imgIdx)}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function apiUpdateDispatch(dispatchId, payload) {
+  return request(`/api/dispatches/${encodeURIComponent(dispatchId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiDeleteDispatch(dispatchId) {
+  return request(`/api/dispatches/${encodeURIComponent(dispatchId)}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function apiDownloadMaterialsExport(params = {}, filename = 'yindu-materials.xlsx') {
+  const qs = buildQuery({ q: params.q })
+  return downloadAuthenticatedFile(`/api/materials/export${qs}`, filename)
+}
+
+export async function apiUploadSampleExtraImages(sampleId, files = []) {
+  const fd = new FormData()
+  for (const f of files) fd.append('files', f)
+  const res = await request(`/api/sample-dispatches/${encodeURIComponent(sampleId)}/images`, {
+    method: 'POST',
+    body: fd,
+  })
+  if (res?.sample) {
+    res.sample.model_image_url = resolveMediaUrl(res.sample.model_image_url)
+    res.sample.sent_sample_image_url = resolveMediaUrl(res.sample.sent_sample_image_url)
+    res.sample.model_photos = (res.sample.model_photos || []).map(resolveMediaUrl)
+    res.sample.extra_images = (res.sample.extra_images || []).map((x) => ({ ...x, url: resolveMediaUrl(x.url) }))
+  }
+  return res
+}
+
+export async function apiDeleteSampleExtraImage(sampleId, imgIdx) {
+  const res = await request(`/api/sample-dispatches/${encodeURIComponent(sampleId)}/images/${encodeURIComponent(imgIdx)}`, {
+    method: 'DELETE',
+  })
+  if (res?.sample) {
+    res.sample.extra_images = (res.sample.extra_images || []).map((x) => ({ ...x, url: resolveMediaUrl(x.url) }))
+  }
+  return res
+}
+
+export async function apiReorderSampleImages(sampleId, urls) {
+  const res = await request(`/api/sample-dispatches/${encodeURIComponent(sampleId)}/images/reorder`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ urls }),
+  })
+  if (res?.sample) {
+    res.sample.sent_sample_image_url = resolveMediaUrl(res.sample.sent_sample_image_url)
+    res.sample.extra_images = (res.sample.extra_images || []).map((x) => ({ ...x, url: resolveMediaUrl(x.url) }))
+  }
+  return res
 }
 
 // ---------------------------------------------------------------------------
@@ -1228,7 +1338,9 @@ export async function apiFetchSamples(params = {}) {
     items: (res.items || []).map((s) => ({
       ...s,
       model_image_url: s.model_image_url ? resolveMediaUrl(s.model_image_url) : '',
+      model_photos: (s.model_photos || []).map(resolveMediaUrl),
       sent_sample_image_url: s.sent_sample_image_url ? resolveMediaUrl(s.sent_sample_image_url) : '',
+      extra_images: (s.extra_images || []).map((x) => ({ ...x, url: resolveMediaUrl(x.url) })),
     })),
   }
 }
@@ -1522,6 +1634,7 @@ export async function apiFetchRecycleBin(params = {}) {
   const qs = buildQuery({
     q: params.q,
     section: params.section,
+    bin_scope: params.binScope,
     item_type: params.itemType,
     year: params.year,
     month: params.month,
@@ -1539,32 +1652,40 @@ export async function apiFetchRecycleBin(params = {}) {
   }
 }
 
-export async function apiRestoreRecycleBinItem(id) {
-  return request(`/api/recycle-bin/${encodeURIComponent(id)}/restore`, { method: 'POST' })
+export async function apiRestoreRecycleBinItem(id, binScope = '') {
+  const qs = binScope ? `?bin_scope=${encodeURIComponent(binScope)}` : ''
+  return request(`/api/recycle-bin/${encodeURIComponent(id)}/restore${qs}`, { method: 'POST' })
 }
 
-export async function apiRestoreAllRecycleBin(ids = null) {
-  return request('/api/recycle-bin/restore-all', {
+export async function apiRestoreAllRecycleBin(ids = null, binScope = '') {
+  const qs = binScope ? `?bin_scope=${encodeURIComponent(binScope)}` : ''
+  return request(`/api/recycle-bin/restore-all${qs}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(ids && ids.length ? { ids } : {}),
+    body: JSON.stringify({
+      ...(ids && ids.length ? { ids } : {}),
+      ...(binScope ? { bin_scope: binScope } : {}),
+    }),
   })
 }
 
-export async function apiDeletePermanentRecycleBinItem(id) {
-  return request(`/api/recycle-bin/${encodeURIComponent(id)}`, { method: 'DELETE' })
+export async function apiDeletePermanentRecycleBinItem(id, binScope = '') {
+  const qs = binScope ? `?bin_scope=${encodeURIComponent(binScope)}` : ''
+  return request(`/api/recycle-bin/${encodeURIComponent(id)}${qs}`, { method: 'DELETE' })
 }
 
-export async function apiBulkDeletePermanentRecycleBin(ids) {
-  return request('/api/recycle-bin/bulk-delete-permanent', {
+export async function apiBulkDeletePermanentRecycleBin(ids, binScope = '') {
+  const qs = binScope ? `?bin_scope=${encodeURIComponent(binScope)}` : ''
+  return request(`/api/recycle-bin/bulk-delete-permanent${qs}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ids }),
+    body: JSON.stringify({ ids, ...(binScope ? { bin_scope: binScope } : {}) }),
   })
 }
 
-export async function apiEmptyRecycleBin() {
-  return request('/api/recycle-bin/empty?confirm=true', { method: 'DELETE' })
+export async function apiEmptyRecycleBin(binScope = '') {
+  const qs = binScope ? `&bin_scope=${encodeURIComponent(binScope)}` : ''
+  return request(`/api/recycle-bin/empty?confirm=true${qs}`, { method: 'DELETE' })
 }
 
 // ---------------------------------------------------------------------------

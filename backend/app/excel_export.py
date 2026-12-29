@@ -41,16 +41,19 @@ def format_qty_clean(value: Any) -> str:
 
 
 def format_short_date_ddmm(iso_date: str) -> str:
-    """Format YYYY-MM-DD as DD/MM for the Order Status Sent PCS cell display."""
+    """Format YYYY-MM-DD as DD/MM/YYYY for the Order Status Sent PCS cell display."""
     raw = str(iso_date or "").strip()
     if not raw:
         return ""
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", raw)
     if m:
-        return f"{m.group(3)}/{m.group(2)}"
+        return f"{m.group(3)}/{m.group(2)}/{m.group(1)}"
     m2 = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})", raw)
     if m2:
-        return f"{int(m2.group(1)):02d}/{int(m2.group(2)):02d}"
+        yr = m2.group(3)
+        if len(yr) == 2:
+            yr = f"20{yr}"
+        return f"{int(m2.group(1)):02d}/{int(m2.group(2)):02d}/{yr}"
     m3 = re.match(r"^(\d{1,2})[/-](\d{1,2})$", raw)
     if m3:
         return f"{int(m3.group(1)):02d}/{int(m3.group(2)):02d}"
@@ -58,7 +61,7 @@ def format_short_date_ddmm(iso_date: str) -> str:
 
 
 def format_sent_entry_line(quantity: Any, unit: str = "pcs", sent_date: str = "") -> str:
-    """Return 'Quantity Unit - DD/MM' matching the required Order Status display."""
+    """Return 'Quantity Unit - DD/MM/YYYY' matching the required Order Status display."""
     qty_str = format_qty_clean(quantity)
     unit_str = (unit or "pcs").strip()
     date_str = format_short_date_ddmm(sent_date)
@@ -116,6 +119,20 @@ def _load_image_bytes(src: str, storage_root: Path, cache: dict[str, bytes | Non
             sample_root = (storage_root / "samples").resolve()
             target = (sample_root / fname).resolve()
             if target.is_relative_to(sample_root) and target.is_file():
+                raw_img = Image.open(target)
+                raw_img.load()
+        elif key.startswith("/api/custom-fields/file/"):
+            fname = Path(key.split("?", 1)[0]).name
+            custom_root = (storage_root / "custom_media").resolve()
+            target = (custom_root / fname).resolve()
+            if target.is_relative_to(custom_root) and target.is_file():
+                raw_img = Image.open(target)
+                raw_img.load()
+        elif key.startswith("/api/orders/file/"):
+            fname = Path(key.split("?", 1)[0]).name
+            ord_root = (storage_root / "order_images").resolve()
+            target = (ord_root / fname).resolve()
+            if target.is_relative_to(ord_root) and target.is_file():
                 raw_img = Image.open(target)
                 raw_img.load()
         elif key.startswith("/storage/"):
@@ -185,18 +202,22 @@ def embed_image_in_cell(
     height_px: int,
     keep_alive: list[io.BytesIO],
     pad_px: int = 5,
+    offset_x_px: int = 0,
+    offset_y_px: int = 0,
 ) -> None:
-    """Anchor an image strictly inside a single Excel cell using OneCellAnchor with pixel padding."""
+    """Anchor an image strictly inside a single Excel cell using OneCellAnchor with pixel padding and positioning."""
     buf = io.BytesIO(jpeg_bytes)
     keep_alive.append(buf)
     xl_img = XLImage(buf)
     xl_img.width = width_px
     xl_img.height = height_px
+    col_off = max(0, int(pad_px + offset_x_px))
+    row_off = max(0, int(pad_px + offset_y_px))
     marker = AnchorMarker(
         col=col_idx_1based - 1,
-        colOff=pixels_to_EMU(pad_px),
+        colOff=pixels_to_EMU(col_off),
         row=row_idx_1based - 1,
-        rowOff=pixels_to_EMU(pad_px),
+        rowOff=pixels_to_EMU(row_off),
     )
     size = XDRPositiveSize2D(pixels_to_EMU(width_px), pixels_to_EMU(height_px))
     xl_img.anchor = OneCellAnchor(_from=marker, ext=size)
@@ -263,17 +284,47 @@ def write_styled_worksheet(
 
             if ctype == "image":
                 cell.value = ""
-                cell.alignment = Alignment(horizontal="center", vertical="center")
+                meta = row_data.get("__image_meta") if isinstance(row_data.get("__image_meta"), dict) else {}
+                align_h = str(meta.get("align_h") or "center").lower()
+                align_v = str(meta.get("align_v") or "center").lower()
+                if align_v == "middle":
+                    align_v = "center"
+                if align_h not in {"left", "center", "right"}:
+                    align_h = "center"
+                if align_v not in {"top", "center", "bottom"}:
+                    align_v = "center"
+                cell.alignment = Alignment(horizontal=align_h, vertical=align_v)
                 src = str(val or "").strip()
                 if src:
-                    loaded = _load_image_bytes(src, storage_root, cache, thumb_px=thumb_px)
+                    target_w = int(meta.get("width_px") or thumb_px) if meta and c.get("use_image_meta") else thumb_px
+                    target_h = int(meta.get("height_px") or target_w) if meta and c.get("use_image_meta") else thumb_px
+                    target_px = max(32, min(280, max(target_w, target_h)))
+                    loaded = _load_image_bytes(src, storage_root, cache, thumb_px=target_px)
                     if loaded is not None:
                         jbytes, iw, ih = loaded
-                        embed_image_in_cell(ws, excel_row, col_idx, jbytes, iw, ih, keep_alive, pad_px=5)
-                        max_img_width_by_col[col_idx] = max(max_img_width_by_col.get(col_idx, 0), iw)
-                        needed_pt = ih * 0.78 + 11.0
+                        # Apply explicit width/height bounds if configured for Order Management positioning
+                        if meta and c.get("use_image_meta"):
+                            scale_w = max(28, min(260, int(meta.get("width_px") or iw)))
+                            scale_h = max(28, min(260, int(meta.get("height_px") or ih)))
+                            ratio = min(scale_w / max(1, iw), scale_h / max(1, ih))
+                            iw = max(24, int(round(iw * ratio)))
+                            ih = max(24, int(round(ih * ratio)))
+                        col_px_est = col_widths[col_idx - 1] * 7.0
+                        off_x = max(0, int(meta.get("offset_x") or 0)) if meta and c.get("use_image_meta") else 0
+                        off_y = max(0, int(meta.get("offset_y") or 0)) if meta and c.get("use_image_meta") else 0
+                        if align_h == "center" and col_px_est > iw + 10:
+                            off_x += int((col_px_est - iw - 10) / 2)
+                        elif align_h == "right" and col_px_est > iw + 10:
+                            off_x += int(col_px_est - iw - 10)
+                        embed_image_in_cell(ws, excel_row, col_idx, jbytes, iw, ih, keep_alive, pad_px=5, offset_x_px=off_x, offset_y_px=off_y)
+                        max_img_width_by_col[col_idx] = max(max_img_width_by_col.get(col_idx, 0), iw + max(0, int(meta.get("offset_x") or 0)) if (meta and c.get("use_image_meta")) else iw)
+                        needed_pt = (ih + max(0, int(meta.get("offset_y") or 0)) if (meta and c.get("use_image_meta")) else ih) * 0.78 + 11.0
                         row_height_pt = max(row_height_pt, needed_pt)
-            elif ctype in ("number", "currency"):
+            elif ctype == "checkbox":
+                truthy = val in (True, 1, "1", "true", "True", "yes", "Yes", "YES", "checked")
+                cell.value = "Yes" if truthy else ("No" if val in (False, 0, "0", "false", "False", "no", "No", "NO") else "")
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif ctype in ("number", "currency", "quantity"):
                 if val is None or val == "":
                     cell.value = ""
                 else:

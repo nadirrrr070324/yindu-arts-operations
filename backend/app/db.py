@@ -71,6 +71,7 @@ class Model(Base):
     cost = Column(Float, default=0)
     description = Column(Text, default="")
     remarks = Column(Text, default="")
+    extra_cols_json = Column(Text, default="{}", nullable=False)
     ai_metadata_json = Column(Text, default="")
     qr_id = Column(Text, unique=True, nullable=False, index=True)
     model_date = Column(Text, default="", index=True)  # ISO YYYY-MM-DD (editable creation/design date)
@@ -220,6 +221,9 @@ class Order(Base):
     status = Column(Text, default="Order Placed", nullable=False, index=True)
     notes = Column(Text, default="")
     remarks = Column(Text, default="")
+    extra_cols_json = Column(Text, default="{}", nullable=False)
+    tracing_extra_cols_json = Column(Text, default="{}", nullable=False)
+    image_config_json = Column(Text, default="{}", nullable=False)
     version = Column(Integer, default=1, nullable=False)
     created_by_uid = Column(Text, default="")
     created_by_name = Column(Text, default="")
@@ -264,6 +268,7 @@ class SampleDispatch(Base):
     sample_received_by = Column(Text, default="")
     remark_1 = Column(Text, default="")
     remark_2 = Column(Text, default="")
+    extra_images_json = Column(Text, default="[]", nullable=False)
     extra_cols_json = Column(Text, default="{}", nullable=False)
     history_json = Column(Text, default="[]", nullable=False)
     version = Column(Integer, default=1, nullable=False)
@@ -303,8 +308,10 @@ class PricingRecord(Base):
 class CustomFieldConfig(Base):
     __tablename__ = "custom_field_configs"
     id = Column(Integer, primary_key=True)
-    module_key = Column(Text, unique=True, nullable=False, index=True)  # sample_dispatches | pricing_records
+    module_key = Column(Text, unique=True, nullable=False, index=True)  # independent per module
     columns_json = Column(Text, default="[]", nullable=False)
+    widths_json = Column(Text, default="{}", nullable=False)
+    column_order_json = Column(Text, default="[]", nullable=False)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
@@ -335,6 +342,7 @@ class Dispatch(Base):
     dispatch_date = Column(Text, default="", index=True)
     by_name = Column(Text, default="")
     note = Column(Text, default="")
+    extra_cols_json = Column(Text, default="{}", nullable=False)
     created_at = Column(DateTime(timezone=True), default=_utcnow)
 
 
@@ -371,6 +379,7 @@ class CostingRecord(Base):
     cost_per_piece = Column(Float, default=0.0, nullable=False)
     notes = Column(Text, default="")
     costing_by = Column(Text, default="")
+    extra_cols_json = Column(Text, default="{}", nullable=False)
     version = Column(Integer, default=1, nullable=False)
     created_by_uid = Column(Text, default="")
     created_by_name = Column(Text, default="")
@@ -460,6 +469,7 @@ class MaterialItem(Base):
     unit_cost = Column(Float, default=0.0, nullable=False)
     notes = Column(Text, default="")
     remarks = Column(Text, default="")
+    extra_cols_json = Column(Text, default="{}", nullable=False)
     created_at = Column(DateTime(timezone=True), default=_utcnow)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
@@ -489,6 +499,7 @@ class MaterialAllocation(Base):
     qty_label = Column(Text, default="")
     note = Column(Text, default="")
     remarks = Column(Text, default="")
+    extra_cols_json = Column(Text, default="{}", nullable=False)
     status = Column(Text, default="Pending", nullable=False, index=True)  # Pending | Approved | Rejected
     requested_by_uid = Column(Text, default="", index=True)
     requested_by_name = Column(Text, default="")
@@ -514,6 +525,7 @@ class MaterialMovement(Base):
     actor_uid = Column(Text, default="")
     actor_name = Column(Text, default="")
     note = Column(Text, default="")
+    extra_cols_json = Column(Text, default="{}", nullable=False)
     created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
 
 
@@ -734,12 +746,23 @@ def init_db():
             ("models", "ai_metadata_json", "TEXT DEFAULT ''"),
             ("models", "model_date", "TEXT DEFAULT ''"),
             ("models", "remarks", "TEXT DEFAULT ''"),
+            ("models", "extra_cols_json", "TEXT DEFAULT '{}'"),
             ("models", "version", "INTEGER DEFAULT 1"),
             ("models", "updated_at", "TIMESTAMPTZ DEFAULT NOW()"),
             ("materials", "remarks", "TEXT DEFAULT ''"),
+            ("materials", "extra_cols_json", "TEXT DEFAULT '{}'"),
             ("material_allocations", "remarks", "TEXT DEFAULT ''"),
+            ("material_allocations", "extra_cols_json", "TEXT DEFAULT '{}'"),
+            ("material_movements", "extra_cols_json", "TEXT DEFAULT '{}'"),
             ("excel_records", "remarks", "TEXT DEFAULT ''"),
             ("orders", "remarks", "TEXT DEFAULT ''"),
+            ("orders", "extra_cols_json", "TEXT DEFAULT '{}'"),
+            ("orders", "tracing_extra_cols_json", "TEXT DEFAULT '{}'"),
+            ("orders", "image_config_json", "TEXT DEFAULT '{}'"),
+            ("dispatches", "extra_cols_json", "TEXT DEFAULT '{}'"),
+            ("sample_dispatches", "extra_images_json", "TEXT DEFAULT '[]'"),
+            ("custom_field_configs", "widths_json", "TEXT DEFAULT '{}'"),
+            ("custom_field_configs", "column_order_json", "TEXT DEFAULT '[]'"),
             ("photos", "sort_order", "INTEGER DEFAULT 0"),
             ("photos", "cloudinary_public_id", "TEXT DEFAULT ''"),
             ("photos", "image_sha256", "TEXT DEFAULT ''"),
@@ -750,6 +773,7 @@ def init_db():
             ("costings", "additional_charges", "DOUBLE PRECISION DEFAULT 0"),
             ("costings", "subtotal_cost", "DOUBLE PRECISION DEFAULT 0"),
             ("costings", "work_items_json", "TEXT DEFAULT '[]'"),
+            ("costings", "extra_cols_json", "TEXT DEFAULT '{}'"),
             ("costings", "version", "INTEGER DEFAULT 1"),
             ("monthly_order_sheets", "parent_sheet_id", "INTEGER"),
             ("monthly_order_sheets", "record_type", "TEXT DEFAULT 'monthly'"),
@@ -833,6 +857,8 @@ def init_db():
                 conn.execute(text("ALTER TABLE models ADD COLUMN model_date TEXT DEFAULT ''"))
             if "remarks" not in model_cols:
                 conn.execute(text("ALTER TABLE models ADD COLUMN remarks TEXT DEFAULT ''"))
+            if "extra_cols_json" not in model_cols:
+                conn.execute(text("ALTER TABLE models ADD COLUMN extra_cols_json TEXT DEFAULT '{}' NOT NULL"))
             if "version" not in model_cols:
                 conn.execute(text("ALTER TABLE models ADD COLUMN version INTEGER DEFAULT 1 NOT NULL"))
             if "updated_at" not in model_cols:
@@ -840,9 +866,27 @@ def init_db():
             mat_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(materials)")).fetchall()}
             if "remarks" not in mat_cols:
                 conn.execute(text("ALTER TABLE materials ADD COLUMN remarks TEXT DEFAULT ''"))
+            if "extra_cols_json" not in mat_cols:
+                conn.execute(text("ALTER TABLE materials ADD COLUMN extra_cols_json TEXT DEFAULT '{}' NOT NULL"))
             alloc_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(material_allocations)")).fetchall()}
             if "remarks" not in alloc_cols:
                 conn.execute(text("ALTER TABLE material_allocations ADD COLUMN remarks TEXT DEFAULT ''"))
+            if "extra_cols_json" not in alloc_cols:
+                conn.execute(text("ALTER TABLE material_allocations ADD COLUMN extra_cols_json TEXT DEFAULT '{}' NOT NULL"))
+            mov_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(material_movements)")).fetchall()}
+            if "extra_cols_json" not in mov_cols:
+                conn.execute(text("ALTER TABLE material_movements ADD COLUMN extra_cols_json TEXT DEFAULT '{}' NOT NULL"))
+            disp_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(dispatches)")).fetchall()}
+            if "extra_cols_json" not in disp_cols:
+                conn.execute(text("ALTER TABLE dispatches ADD COLUMN extra_cols_json TEXT DEFAULT '{}' NOT NULL"))
+            smp_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(sample_dispatches)")).fetchall()}
+            if "extra_images_json" not in smp_cols:
+                conn.execute(text("ALTER TABLE sample_dispatches ADD COLUMN extra_images_json TEXT DEFAULT '[]' NOT NULL"))
+            cfg_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(custom_field_configs)")).fetchall()}
+            if "widths_json" not in cfg_cols:
+                conn.execute(text("ALTER TABLE custom_field_configs ADD COLUMN widths_json TEXT DEFAULT '{}' NOT NULL"))
+            if "column_order_json" not in cfg_cols:
+                conn.execute(text("ALTER TABLE custom_field_configs ADD COLUMN column_order_json TEXT DEFAULT '[]' NOT NULL"))
             cols = {row[1] for row in conn.execute(text("PRAGMA table_info(photos)")).fetchall()}
             if "sort_order" not in cols:
                 conn.execute(text("ALTER TABLE photos ADD COLUMN sort_order INTEGER DEFAULT 0 NOT NULL"))
@@ -864,6 +908,7 @@ def init_db():
                 ("additional_charges", "REAL DEFAULT 0 NOT NULL"),
                 ("subtotal_cost", "REAL DEFAULT 0 NOT NULL"),
                 ("work_items_json", "TEXT DEFAULT '[]' NOT NULL"),
+                ("extra_cols_json", "TEXT DEFAULT '{}' NOT NULL"),
                 ("version", "INTEGER DEFAULT 1 NOT NULL"),
             ):
                 if cname not in cost_cols:
@@ -924,6 +969,9 @@ def init_db():
                 ("assigned_employee", "TEXT DEFAULT ''"),
                 ("status", "TEXT DEFAULT 'Order Placed' NOT NULL"),
                 ("remarks", "TEXT DEFAULT ''"),
+                ("extra_cols_json", "TEXT DEFAULT '{}' NOT NULL"),
+                ("tracing_extra_cols_json", "TEXT DEFAULT '{}' NOT NULL"),
+                ("image_config_json", "TEXT DEFAULT '{}' NOT NULL"),
                 ("version", "INTEGER DEFAULT 1 NOT NULL"),
             ):
                 if oname not in order_cols:

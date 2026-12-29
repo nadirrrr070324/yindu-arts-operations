@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from PIL import Image
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -499,6 +499,7 @@ def _costing_dict(row: CostingRecord, work_items: list[dict[str, Any]] | None = 
         "cost_per_piece": row.cost_per_piece,
         "notes": row.notes or "",
         "costing_by": row.costing_by or "",
+        "extra_cols": _parse_json_dict(getattr(row, "extra_cols_json", "{}")),
         "version": int(getattr(row, "version", 1) or 1),
         "created_by_uid": row.created_by_uid or "",
         "created_by_name": row.created_by_name or "",
@@ -590,6 +591,7 @@ def list_costings(
                 CostingRecord.title.ilike(pat),
                 CostingRecord.costing_by.ilike(pat),
                 CostingRecord.notes.ilike(pat),
+                CostingRecord.extra_cols_json.ilike(pat),
             )
         )
     if from_date:
@@ -691,6 +693,7 @@ def create_costing(
         cost_per_piece=calc["cost_per_piece"],
         notes=str(payload.get("notes") or "").strip(),
         costing_by=str(payload.get("costing_by") or actor.name or "").strip(),
+        extra_cols_json=json.dumps(payload.get("extra_cols") if isinstance(payload.get("extra_cols"), dict) else {}, ensure_ascii=False),
         version=1,
         created_by_uid=actor.uid,
         created_by_name=actor.name,
@@ -766,6 +769,10 @@ def update_costing(
         row.notes = new_n
     if "costing_by" in payload and payload["costing_by"] is not None:
         row.costing_by = str(payload["costing_by"]).strip()
+    if "extra_cols" in payload and isinstance(payload["extra_cols"], dict):
+        cur_ext = _parse_json_dict(getattr(row, "extra_cols_json", "{}"))
+        cur_ext.update({str(k): "" if v is None else v for k, v in payload["extra_cols"].items()})
+        row.extra_cols_json = json.dumps(cur_ext, ensure_ascii=False)
 
     row.method = calc["method"]
     row.quantity = calc["quantity"]
@@ -908,6 +915,9 @@ def export_costings_excel(
     if include_images and max_imgs == 0:
         max_imgs = 1
     remarks_map = get_remarks_map(db, "costing", [it["id"] for it in items])
+    from .final_routes import _export_custom_col_defs, _get_custom_cols
+
+    custom_cols = _get_custom_cols(db, "costings")
     columns: list[dict[str, Any]] = [
         {"key": "costing_code", "label": "Code", "type": "text"},
         {"key": "model_no", "label": "Model No", "type": "text"},
@@ -935,6 +945,7 @@ def export_costings_excel(
         {"key": "notes", "label": "Remarks", "type": "multiline"},
         {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
         {"key": "updated_date", "label": "Updated", "type": "date"},
+        *_export_custom_col_defs(custom_cols),
     ]
     rows_out = []
     for it in items:
@@ -945,6 +956,8 @@ def export_costings_excel(
             "remarks_history": format_remarks_history_lines(remarks_map.get(str(it["id"]), [])),
             "updated_date": str(it.get("updated_at") or "")[:10],
         }
+        for c in custom_cols:
+            rdict[f"__ext_{c['key']}"] = (it.get("extra_cols") or {}).get(c["key"], "")
         if include_images:
             for i in range(1, max_imgs + 1):
                 rdict[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else ""
@@ -1270,6 +1283,7 @@ def _material_dict(item: MaterialItem, pending_qty: float = 0.0) -> dict[str, An
         "status": _material_status(float(item.stock_qty or 0.0), float(item.reorder_level or 0.0)),
         "notes": item.notes or "",
         "remarks": getattr(item, "remarks", "") or item.notes or "",
+        "extra_cols": _parse_json_dict(getattr(item, "extra_cols_json", "{}")),
         "created_at": item.created_at.isoformat() if item.created_at else None,
         "updated_at": item.updated_at.isoformat() if item.updated_at else None,
     }
@@ -1317,6 +1331,7 @@ def _allocation_dict(row: MaterialAllocation, mat: MaterialItem | None = None) -
         "availability_status": avail_status,
         "note": row.note or "",
         "remarks": getattr(row, "remarks", "") or row.note or "",
+        "extra_cols": _parse_json_dict(getattr(row, "extra_cols_json", "{}")),
         "status": row.status,
         "requested_by_uid": row.requested_by_uid or "",
         "requested_by_name": row.requested_by_name or "",
@@ -1343,6 +1358,7 @@ def _movement_dict(row: MaterialMovement) -> dict[str, Any]:
         "actor_uid": row.actor_uid or "",
         "actor_name": row.actor_name or "",
         "note": row.note or "",
+        "extra_cols": _parse_json_dict(getattr(row, "extra_cols_json", "{}")),
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
@@ -1363,6 +1379,7 @@ def list_materials(
             MaterialItem.category.ilike(pat),
             MaterialItem.notes.ilike(pat),
             MaterialItem.remarks.ilike(pat),
+            MaterialItem.extra_cols_json.ilike(pat),
         ]
         if remark_mat_ids:
             conds.append(MaterialItem.id.in_(remark_mat_ids))
@@ -1376,6 +1393,57 @@ def list_materials(
     )
     pending_map = {int(mid): float(tot or 0.0) for mid, tot in pending_rows if mid is not None}
     return {"items": [_material_dict(it, pending_map.get(it.id, 0.0)) for it in items]}
+
+
+@router.get("/materials/export", dependencies=[Depends(require_perm("reports:export"))])
+def export_materials_excel(
+    q: str | None = Query(None),
+    db: Session = Depends(get_db),
+) -> Response:
+    query = db.query(MaterialItem)
+    if q:
+        pat = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                MaterialItem.name.ilike(pat),
+                MaterialItem.code.ilike(pat),
+                MaterialItem.category.ilike(pat),
+                MaterialItem.notes.ilike(pat),
+                MaterialItem.remarks.ilike(pat),
+                MaterialItem.extra_cols_json.ilike(pat),
+            )
+        )
+    items = query.order_by(MaterialItem.name.asc()).all()
+    from .final_routes import _export_custom_col_defs, _get_custom_cols
+
+    custom_cols = _get_custom_cols(db, "materials")
+    remarks_map = get_remarks_map(db, "material", [it.id for it in items])
+    columns = [
+        {"key": "code", "label": "Code", "type": "text"},
+        {"key": "name", "label": "Material", "type": "text"},
+        {"key": "category", "label": "Category", "type": "text"},
+        {"key": "stock_qty", "label": "Available Stock", "type": "quantity"},
+        {"key": "unit", "label": "Unit", "type": "text"},
+        {"key": "reorder_level", "label": "Reorder At", "type": "number"},
+        {"key": "unit_cost", "label": "Unit Cost", "type": "currency"},
+        {"key": "status", "label": "Status", "type": "text"},
+        {"key": "remarks", "label": "Remarks", "type": "multiline"},
+        {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
+        *_export_custom_col_defs(custom_cols),
+    ]
+    rows_out = []
+    for it in items:
+        d = _material_dict(it)
+        d["remarks_history"] = format_remarks_history_lines(remarks_map.get(str(it.id), []))
+        for c in custom_cols:
+            d[f"__ext_{c['key']}"] = d["extra_cols"].get(c["key"], "")
+        rows_out.append(d)
+    xlsx = build_workbook_bytes("Material Inventory", columns, rows_out, _get_storage_root(), thumb_px=76)
+    return Response(
+        content=xlsx,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=yindu-materials.xlsx"},
+    )
 
 
 @router.post("/materials", status_code=201)
@@ -1407,6 +1475,7 @@ def create_material(
         unit_cost=max(0.0, _safe_float(payload.get("unit_cost"), 0.0)),
         notes=str(payload.get("notes") or "").strip(),
         remarks=str(payload.get("remarks") or payload.get("notes") or "").strip(),
+        extra_cols_json=json.dumps(payload.get("extra_cols") if isinstance(payload.get("extra_cols"), dict) else {}, ensure_ascii=False),
     )
     db.add(item)
     db.flush()
@@ -1460,6 +1529,10 @@ def update_material(
         item.reorder_level = max(0.0, _safe_float(payload["reorder_level"], item.reorder_level))
     if "unit_cost" in payload:
         item.unit_cost = max(0.0, _safe_float(payload["unit_cost"], item.unit_cost))
+    if "extra_cols" in payload and isinstance(payload["extra_cols"], dict):
+        cur_ext = _parse_json_dict(getattr(item, "extra_cols_json", "{}"))
+        cur_ext.update({str(k): "" if v is None else v for k, v in payload["extra_cols"].items()})
+        item.extra_cols_json = json.dumps(cur_ext, ensure_ascii=False)
     if "stock_qty" in payload or "delta_qty" in payload:
         if "delta_qty" in payload and payload["delta_qty"] is not None:
             new_qty = max(0.0, old_qty + _safe_float(payload["delta_qty"], 0.0))
@@ -1574,6 +1647,7 @@ def save_model_materials(
 def list_allocations(
     status: str | None = Query(None),
     model_no: str | None = Query(None),
+    q: str | None = Query(None),
     mine: bool = Query(False),
     actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -1583,6 +1657,18 @@ def list_allocations(
         query = query.filter(MaterialAllocation.status == status.strip())
     if model_no:
         query = query.filter(func.lower(MaterialAllocation.model_no) == model_no.strip().lower())
+    if q:
+        pat = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                MaterialAllocation.request_code.ilike(pat),
+                MaterialAllocation.material_name.ilike(pat),
+                MaterialAllocation.model_no.ilike(pat),
+                MaterialAllocation.note.ilike(pat),
+                MaterialAllocation.remarks.ilike(pat),
+                MaterialAllocation.extra_cols_json.ilike(pat),
+            )
+        )
     if mine:
         query = query.filter(MaterialAllocation.requested_by_uid == actor.uid)
     rows = query.order_by(MaterialAllocation.id.desc()).all()
@@ -1641,6 +1727,7 @@ def create_allocation(
         qty_label=qty_label,
         note=note,
         remarks=remarks_val,
+        extra_cols_json=json.dumps(payload.get("extra_cols") if isinstance(payload.get("extra_cols"), dict) else {}, ensure_ascii=False),
         status="Pending",
         requested_by_uid=actor.uid,
         requested_by_name=actor.name,
@@ -1757,6 +1844,7 @@ def decide_allocation(
 def list_material_movements(
     material_id: int | None = Query(None),
     model_no: str | None = Query(None),
+    q: str | None = Query(None),
     limit: int = Query(100, ge=1, le=500),
     _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -1766,6 +1854,17 @@ def list_material_movements(
         query = query.filter(MaterialMovement.material_id == material_id)
     if model_no:
         query = query.filter(func.lower(MaterialMovement.model_no) == model_no.strip().lower())
+    if q:
+        pat = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                MaterialMovement.material_name.ilike(pat),
+                MaterialMovement.request_code.ilike(pat),
+                MaterialMovement.model_no.ilike(pat),
+                MaterialMovement.note.ilike(pat),
+                MaterialMovement.extra_cols_json.ilike(pat),
+            )
+        )
     rows = query.order_by(MaterialMovement.id.desc()).limit(limit).all()
     return {"items": [_movement_dict(r) for r in rows]}
 
@@ -1803,15 +1902,23 @@ def _norm_order_unit(raw: Any) -> str:
     return ORDER_UNIT_ALIASES.get(cleaned, cleaned[:24])
 
 
-def _order_dict(row: Order) -> dict[str, Any]:
+def _order_dict(row: Order, db: Session | None = None) -> dict[str, Any]:
     qty = float(row.required_qty or 0.0)
     rate = float(getattr(row, "order_rate", 0.0) or 0.0)
     total_val = float(getattr(row, "total_value", 0.0) or 0.0) or round(qty * rate, 2)
+    img_cfg = _parse_json_dict(getattr(row, "image_config_json", "{}"))
+    model_photos: list[str] = []
+    if row.model_id and db is not None:
+        phs = db.query(Photo).filter(Photo.model_id == row.model_id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
+        model_photos = [storage_url(p.thumb_path or p.storage_path) for p in phs]
     return {
         "id": row.id,
         "order_code": row.order_code,
         "model_id": row.model_id,
         "model_no": row.model_no or "",
+        "model_image_url": img_cfg.get("primary_image_url") or (model_photos[0] if model_photos else ""),
+        "model_photos": model_photos,
+        "image_config": img_cfg,
         "item": row.item or "",
         "customer": row.customer or "",
         "location": row.location or "",
@@ -1829,6 +1936,8 @@ def _order_dict(row: Order) -> dict[str, Any]:
         "status": getattr(row, "status", "Order Placed") or "Order Placed",
         "notes": row.notes or "",
         "remarks": getattr(row, "remarks", "") or row.notes or "",
+        "extra_cols": _parse_json_dict(getattr(row, "extra_cols_json", "{}")),
+        "tracing_extra_cols": _parse_json_dict(getattr(row, "tracing_extra_cols_json", "{}")),
         "version": int(getattr(row, "version", 1) or 1),
         "created_by_uid": row.created_by_uid or "",
         "created_by_name": row.created_by_name or "",
@@ -1847,6 +1956,7 @@ def _dispatch_dict(row: Dispatch) -> dict[str, Any]:
         "dispatch_date": row.dispatch_date or "",
         "by": row.by_name or "",
         "note": row.note or "",
+        "extra_cols": _parse_json_dict(getattr(row, "extra_cols_json", "{}")),
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
@@ -1873,6 +1983,8 @@ def list_orders(
             Order.location.ilike(pat),
             Order.notes.ilike(pat),
             Order.remarks.ilike(pat),
+            Order.extra_cols_json.ilike(pat),
+            Order.tracing_extra_cols_json.ilike(pat),
         ]
         if remark_codes:
             conds.append(Order.order_code.in_(remark_codes))
@@ -1892,7 +2004,7 @@ def list_orders(
     orders = query.order_by(Order.id.desc()).all()
     dispatches = db.query(Dispatch).order_by(Dispatch.id.desc()).all()
     return {
-        "orders": [_order_dict(o) for o in orders],
+        "orders": [_order_dict(o, db) for o in orders],
         "dispatches": [_dispatch_dict(d) for d in dispatches],
     }
 
@@ -1938,6 +2050,9 @@ def create_order(
         status=status,
         notes=str(payload.get("notes") or "").strip(),
         remarks=str(payload.get("remarks") or payload.get("notes") or "").strip(),
+        extra_cols_json=json.dumps(payload.get("extra_cols") if isinstance(payload.get("extra_cols"), dict) else {}, ensure_ascii=False),
+        tracing_extra_cols_json=json.dumps(payload.get("tracing_extra_cols") if isinstance(payload.get("tracing_extra_cols"), dict) else {}, ensure_ascii=False),
+        image_config_json=json.dumps(payload.get("image_config") if isinstance(payload.get("image_config"), dict) else {}, ensure_ascii=False),
         version=1,
         created_by_uid=actor.uid,
         created_by_name=actor.name,
@@ -1949,7 +2064,7 @@ def create_order(
     write_audit_log(db, actor, "Order created", f"{order.order_code} · {order.model_no} · {order.required_qty:g} {order.unit}", request.client.host if request.client else "")
     db.commit()
     db.refresh(order)
-    return {"order": _order_dict(order)}
+    return {"order": _order_dict(order, db)}
 
 
 @router.patch("/orders/{order_ref}")
@@ -1992,12 +2107,108 @@ def update_order(
     for dfield in ("order_date", "dispatch_date", "expected_completion_date", "delivery_date"):
         if dfield in payload:
             setattr(order, dfield, _norm_date(payload[dfield]))
+    if "extra_cols" in payload and isinstance(payload["extra_cols"], dict):
+        cur_e = _parse_json_dict(getattr(order, "extra_cols_json", "{}"))
+        cur_e.update({str(k): "" if v is None else v for k, v in payload["extra_cols"].items()})
+        order.extra_cols_json = json.dumps(cur_e, ensure_ascii=False)
+    if "tracing_extra_cols" in payload and isinstance(payload["tracing_extra_cols"], dict):
+        cur_te = _parse_json_dict(getattr(order, "tracing_extra_cols_json", "{}"))
+        cur_te.update({str(k): "" if v is None else v for k, v in payload["tracing_extra_cols"].items()})
+        order.tracing_extra_cols_json = json.dumps(cur_te, ensure_ascii=False)
+    if "image_config" in payload and isinstance(payload["image_config"], dict):
+        cur_ic = _parse_json_dict(getattr(order, "image_config_json", "{}"))
+        cur_ic.update(payload["image_config"])
+        order.image_config_json = json.dumps(cur_ic, ensure_ascii=False)
     order.version = int(getattr(order, "version", 1) or 1) + 1
     order.updated_at = _utcnow()
     write_audit_log(db, actor, "Order updated", f"{order.order_code} · {order.model_no} · {order.required_qty:g} {getattr(order, 'unit', 'pcs') or 'pcs'}", request.client.host if request.client else "")
     db.commit()
     db.refresh(order)
-    return {"order": _order_dict(order)}
+    return {"order": _order_dict(order, db)}
+
+
+@router.get("/orders/file/{filename}")
+def serve_order_image_file(filename: str, _user: User = Depends(get_current_user)) -> FileResponse:
+    root = (_get_storage_root() / "order_images").resolve()
+    target = (root / Path(filename).name).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Order image not found")
+    return FileResponse(target, headers={"Cache-Control": "private, max-age=3600"})
+
+
+@router.post("/orders/{order_ref}/images")
+async def upload_order_images(
+    order_ref: str,
+    files: list[UploadFile] = File(...),
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    order = db.query(Order).filter(or_(Order.order_code == order_ref, Order.id == (int(order_ref) if order_ref.isdigit() else -1))).first()
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    ord_dir = (_get_storage_root() / "order_images").resolve()
+    ord_dir.mkdir(parents=True, exist_ok=True)
+    cfg = _parse_json_dict(getattr(order, "image_config_json", "{}"))
+    custom_imgs = cfg.get("custom_images") if isinstance(cfg.get("custom_images"), list) else []
+    for upload in files:
+        orig = upload.filename or "order.jpg"
+        ext = Path(orig).suffix.lower()
+        if ext not in {".jpg", ".jpeg", ".png", ".webp"}:
+            raise HTTPException(status_code=400, detail="Unsupported image format (use JPG, PNG, or WEBP)")
+        data = await upload.read()
+        if not data:
+            continue
+        if len(data) > 15 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Image exceeds 15 MB")
+        fname = f"ord-{uuid.uuid4().hex}{ext}"
+        (ord_dir / fname).write_bytes(data)
+        custom_imgs.append({"filename": fname, "url": f"/api/orders/file/{fname}", "uploaded_by": actor.name, "uploaded_at": _utcnow().isoformat()})
+    cfg["custom_images"] = custom_imgs
+    order.image_config_json = json.dumps(cfg, ensure_ascii=False)
+    order.updated_at = _utcnow()
+    db.commit()
+    db.refresh(order)
+    return {"order": _order_dict(order, db)}
+
+
+@router.delete("/orders/{order_ref}/images/{img_idx}")
+def delete_order_image(
+    order_ref: str,
+    img_idx: int,
+    request: Request,
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    order = db.query(Order).filter(or_(Order.order_code == order_ref, Order.id == (int(order_ref) if order_ref.isdigit() else -1))).first()
+    if order is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    cfg = _parse_json_dict(getattr(order, "image_config_json", "{}"))
+    custom_imgs = cfg.get("custom_images") if isinstance(cfg.get("custom_images"), list) else []
+    if img_idx < 0 or img_idx >= len(custom_imgs):
+        raise HTTPException(status_code=404, detail="Order image not found")
+    removed = custom_imgs.pop(img_idx)
+    if cfg.get("primary_image_url") == removed.get("url"):
+        cfg["primary_image_url"] = ""
+    move_to_recycle_bin(
+        db,
+        item_type="order_image",
+        original_id=f"{order.order_code}:{img_idx}",
+        item_name=f"Order Image · {order.order_code}",
+        section="Order Management",
+        original_parent_id=order.id,
+        original_location=f"Order {order.order_code}",
+        image_preview_url=str(removed.get("url") or ""),
+        snapshot={"order_code": order.order_code, "image": removed},
+        asset_refs=[{"kind": "order_image", "filename": str(removed.get("filename") or "")}] if removed.get("filename") else [],
+        actor=actor,
+    )
+    cfg["custom_images"] = custom_imgs
+    order.image_config_json = json.dumps(cfg, ensure_ascii=False)
+    order.updated_at = _utcnow()
+    write_audit_log(db, actor, "Order image moved to Recycle Bin", order.order_code, request.client.host if request.client else "")
+    db.commit()
+    db.refresh(order)
+    return {"order": _order_dict(order, db)}
 
 
 @router.delete("/orders/{order_ref}")
@@ -2021,7 +2232,7 @@ def delete_order(
         item_type="order",
         original_id=code,
         item_name=f"{code} · {order.model_no or 'No model'} ({order.customer or '—'})",
-        section="Orders",
+        section="Order Management",
         original_year=orig_yr,
         original_month=orig_mo,
         original_location="Order Management",
@@ -2047,6 +2258,9 @@ def delete_order(
                 "status": getattr(order, "status", "Order Placed") or "Order Placed",
                 "notes": order.notes or "",
                 "remarks": getattr(order, "remarks", "") or "",
+                "extra_cols_json": getattr(order, "extra_cols_json", "{}") or "{}",
+                "tracing_extra_cols_json": getattr(order, "tracing_extra_cols_json", "{}") or "{}",
+                "image_config_json": getattr(order, "image_config_json", "{}") or "{}",
                 "version": int(getattr(order, "version", 1) or 1),
                 "created_by_uid": order.created_by_uid or "",
                 "created_by_name": order.created_by_name or "",
@@ -2058,6 +2272,7 @@ def delete_order(
                     "dispatch_date": d.dispatch_date or "",
                     "by_name": d.by_name or "",
                     "note": d.note or "",
+                    "extra_cols_json": getattr(d, "extra_cols_json", "{}") or "{}",
                 }
                 for d in disps
             ],
@@ -2104,7 +2319,14 @@ def export_orders_excel(
     if q:
         pat = f"%{q.strip()}%"
         query = query.filter(
-            or_(Order.order_code.ilike(pat), Order.model_no.ilike(pat), Order.customer.ilike(pat), Order.notes.ilike(pat), Order.remarks.ilike(pat))
+            or_(
+                Order.order_code.ilike(pat),
+                Order.model_no.ilike(pat),
+                Order.customer.ilike(pat),
+                Order.notes.ilike(pat),
+                Order.remarks.ilike(pat),
+                Order.extra_cols_json.ilike(pat),
+            )
         )
     orders = query.order_by(Order.id.desc()).all()
     oids = [o.id for o in orders]
@@ -2118,6 +2340,11 @@ def export_orders_excel(
         for p in db.query(Photo).filter(Photo.model_id.in_(mids)).order_by(Photo.sort_order.asc(), Photo.id.asc()).all():
             photos_by_mid.setdefault(p.model_id, []).append(p)
     remarks_map = get_remarks_map(db, "order", [o.order_code for o in orders])
+    from .final_routes import _export_custom_col_defs, _get_custom_config_bundle
+
+    ord_cfg = _get_custom_config_bundle(db, "orders")
+    custom_cols = ord_cfg["columns"]
+    col_order = ord_cfg["column_order"]
     max_imgs = max((len(photos_by_mid.get(o.model_id, [])) for o in orders if o.model_id), default=1) if include_images else 0
     if include_images and max_imgs == 0:
         max_imgs = 1
@@ -2128,7 +2355,7 @@ def export_orders_excel(
     ]
     if include_images:
         for i in range(1, max_imgs + 1):
-            columns.append({"key": f"__img_{i}", "label": "Model Image" if max_imgs == 1 else f"Model Image {i}", "type": "image"})
+            columns.append({"key": f"__img_{i}", "label": "Model Image" if max_imgs == 1 else f"Model Image {i}", "type": "image", "use_image_meta": i == 1})
     columns.extend(
         [
             {"key": "item", "label": "Item", "type": "text"},
@@ -2143,12 +2370,28 @@ def export_orders_excel(
             {"key": "status", "label": "Status", "type": "text"},
             {"key": "remarks", "label": "Remarks", "type": "multiline"},
             {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
+            *_export_custom_col_defs(custom_cols),
         ]
     )
+    if col_order:
+        order_idx = {str(k): i for i, k in enumerate(col_order)}
+        def _sort_col_key(c: dict[str, Any]) -> tuple[int, int]:
+            k = c["key"]
+            if k.startswith("__img_"):
+                base = order_idx.get("image", order_idx.get("__img_1", 2))
+                return (base, int(k.split("_")[-1]))
+            if k.startswith("__ext_"):
+                raw_k = k[6:]
+                return (order_idx.get(raw_k, order_idx.get(k, 1000)), 0)
+            return (order_idx.get(k, 900), 0)
+        columns = sorted(columns, key=_sort_col_key)
+
     rows_out = []
     for o in orders:
         done = disp_map.get(o.id, 0.0)
         req = float(o.required_qty or 0.0)
+        extras = _parse_json_dict(getattr(o, "extra_cols_json", "{}"))
+        img_cfg = _parse_json_dict(getattr(o, "image_config_json", "{}"))
         obj: dict[str, Any] = {
             "order_code": o.order_code,
             "model_no": o.model_no or "",
@@ -2164,11 +2407,28 @@ def export_orders_excel(
             "status": getattr(o, "status", "Order Placed") or "Order Placed",
             "remarks": getattr(o, "remarks", "") or o.notes or "",
             "remarks_history": format_remarks_history_lines(remarks_map.get(o.order_code, [])),
+            "__image_meta": img_cfg,
         }
+        for c in custom_cols:
+            obj[f"__ext_{c['key']}"] = extras.get(c["key"], "")
         if include_images:
             phs = photos_by_mid.get(o.model_id, []) if o.model_id else []
+            ordered_urls: list[str] = []
+            if img_cfg.get("primary_image_url"):
+                ordered_urls.append(str(img_cfg["primary_image_url"]))
+            if isinstance(img_cfg.get("ordered_urls"), list):
+                for u in img_cfg["ordered_urls"]:
+                    if u and str(u) not in ordered_urls:
+                        ordered_urls.append(str(u))
+            for ph in phs:
+                u = ph.thumb_path or ph.storage_path
+                if u and u not in ordered_urls:
+                    ordered_urls.append(u)
+            for ci in (img_cfg.get("custom_images") or []):
+                if isinstance(ci, dict) and ci.get("url") and str(ci["url"]) not in ordered_urls:
+                    ordered_urls.append(str(ci["url"]))
             for i in range(1, max_imgs + 1):
-                obj[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else ""
+                obj[f"__img_{i}"] = ordered_urls[i - 1] if i <= len(ordered_urls) else ""
         rows_out.append(obj)
     xlsx = build_workbook_bytes("Orders", columns, rows_out, _get_storage_root(), thumb_px=86)
     return Response(
@@ -2196,6 +2456,10 @@ def export_dispatches_excel(
     max_imgs = max((len(v) for v in photos_by_mid.values()), default=1) if include_images else 0
     if include_images and max_imgs == 0:
         max_imgs = 1
+    from .final_routes import _export_custom_col_defs, _get_custom_cols
+
+    custom_cols = _get_custom_cols(db, "dispatches")
+    remarks_map = get_remarks_map(db, "dispatch", [d.id for d, _ in pairs])
     columns: list[dict[str, Any]] = [
         {"key": "dispatch_date", "label": "Dispatch Date", "type": "date"},
         {"key": "order_code", "label": "Order", "type": "text"},
@@ -2210,10 +2474,13 @@ def export_dispatches_excel(
         {"key": "unit", "label": "Unit", "type": "text"},
         {"key": "by_name", "label": "Recorded By", "type": "text"},
         {"key": "note", "label": "Remarks / Note", "type": "multiline"},
+        {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
+        *_export_custom_col_defs(custom_cols),
     ]
     rows_out = []
     for d, o in pairs:
         phs = photos_by_mid.get(o.model_id, []) if o.model_id else []
+        d_ext = _parse_json_dict(getattr(d, "extra_cols_json", "{}"))
         rdict: dict[str, Any] = {
             "dispatch_date": d.dispatch_date or "",
             "order_code": d.order_code or o.order_code,
@@ -2223,7 +2490,10 @@ def export_dispatches_excel(
             "unit": getattr(o, "unit", "pcs") or "pcs",
             "by_name": d.by_name or "",
             "note": d.note or "",
+            "remarks_history": format_remarks_history_lines(remarks_map.get(str(d.id), [])),
         }
+        for c in custom_cols:
+            rdict[f"__ext_{c['key']}"] = d_ext.get(c["key"], "")
         if include_images:
             for i in range(1, max_imgs + 1):
                 rdict[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else ""
@@ -2246,6 +2516,9 @@ def export_allocations_excel(db: Session = Depends(get_db)) -> Response:
             photos_by_mid.setdefault(p.model_id, []).append(p)
     max_imgs = max((len(v) for v in photos_by_mid.values()), default=1) or 1
     remarks_map = get_remarks_map(db, "allocation", [r.request_code for r in rows])
+    from .final_routes import _export_custom_col_defs, _get_custom_cols
+
+    custom_cols = _get_custom_cols(db, "allocations")
     columns = [
         {"key": "request_code", "label": "ID", "type": "text"},
         {"key": "model_no", "label": "Model No", "type": "text"},
@@ -2257,10 +2530,12 @@ def export_allocations_excel(db: Session = Depends(get_db)) -> Response:
         {"key": "decided_by_name", "label": "Decided By", "type": "text"},
         {"key": "remarks", "label": "Remarks", "type": "multiline"},
         {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
+        *_export_custom_col_defs(custom_cols),
     ]
     rows_out = []
     for r in rows:
         phs = photos_by_mid.get(r.model_id, []) if r.model_id else []
+        a_ext = _parse_json_dict(getattr(r, "extra_cols_json", "{}"))
         rdict: dict[str, Any] = {
             "request_code": r.request_code,
             "model_no": r.model_no or "",
@@ -2272,6 +2547,8 @@ def export_allocations_excel(db: Session = Depends(get_db)) -> Response:
             "remarks": getattr(r, "remarks", "") or r.note or "",
             "remarks_history": format_remarks_history_lines(remarks_map.get(r.request_code, [])),
         }
+        for c in custom_cols:
+            rdict[f"__ext_{c['key']}"] = a_ext.get(c["key"], "")
         for i in range(1, max_imgs + 1):
             rdict[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else ""
         rows_out.append(rdict)
@@ -2312,8 +2589,12 @@ def create_dispatch(
         dispatch_date=ddate,
         by_name=actor.name,
         note=str(payload.get("note") or "").strip(),
+        extra_cols_json=json.dumps(payload.get("extra_cols") if isinstance(payload.get("extra_cols"), dict) else {}, ensure_ascii=False),
     )
     db.add(disp)
+    db.flush()
+    if disp.note:
+        record_remark_note(db, "dispatch", disp.id, disp.note, actor, remark_type="dispatch", entity_label=f"{order.order_code} dispatch")
     if not order.dispatch_date:
         order.dispatch_date = ddate
     new_total_sent = already + qty
@@ -2328,6 +2609,85 @@ def create_dispatch(
     db.commit()
     db.refresh(disp)
     return {"dispatch": _dispatch_dict(disp)}
+
+
+@router.patch("/dispatches/{dispatch_id}")
+def update_dispatch(
+    dispatch_id: int,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("dispatch:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    disp = db.query(Dispatch).filter(Dispatch.id == dispatch_id).one_or_none()
+    if disp is None:
+        raise HTTPException(status_code=404, detail="Dispatch record not found")
+    if "qty" in payload:
+        new_q = _safe_float(payload.get("qty"), -1.0)
+        if new_q <= 0:
+            raise HTTPException(status_code=422, detail="Quantity must be greater than zero")
+        disp.qty = new_q
+    if "dispatch_date" in payload or "date" in payload:
+        raw_d = payload.get("dispatch_date") if "dispatch_date" in payload else payload.get("date")
+        disp.dispatch_date = _norm_date(raw_d) or str(raw_d or "")
+    if "note" in payload and payload["note"] is not None:
+        new_note = str(payload["note"]).strip()
+        if new_note and new_note != (disp.note or "").strip():
+            record_remark_note(db, "dispatch", disp.id, new_note, actor, remark_type="update", entity_label=f"{disp.order_code} dispatch")
+        disp.note = new_note
+    if "extra_cols" in payload and isinstance(payload["extra_cols"], dict):
+        cur = _parse_json_dict(getattr(disp, "extra_cols_json", "{}"))
+        cur.update({str(k): "" if v is None else v for k, v in payload["extra_cols"].items()})
+        disp.extra_cols_json = json.dumps(cur, ensure_ascii=False)
+    write_audit_log(db, actor, "Dispatch updated", f"{disp.dispatch_code} · {disp.order_code}", request.client.host if request.client else "")
+    db.commit()
+    db.refresh(disp)
+    return {"dispatch": _dispatch_dict(disp)}
+
+
+@router.delete("/dispatches/{dispatch_id}")
+def delete_dispatch(
+    dispatch_id: int,
+    request: Request,
+    actor: User = Depends(require_perm("dispatch:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    disp = db.query(Dispatch).filter(Dispatch.id == dispatch_id).one_or_none()
+    if disp is None:
+        raise HTTPException(status_code=404, detail="Dispatch record not found")
+    order = db.query(Order).filter(Order.id == disp.order_id).one_or_none()
+    ddate = (disp.dispatch_date or "").strip()
+    orig_yr = int(ddate[:4]) if len(ddate) >= 4 and ddate[:4].isdigit() else None
+    orig_mo = int(ddate[5:7]) if len(ddate) >= 7 and ddate[5:7].isdigit() else None
+    bin_item = move_to_recycle_bin(
+        db,
+        item_type="dispatch",
+        original_id=disp.dispatch_code,
+        item_name=f"{disp.dispatch_code} · {disp.order_code} ({disp.qty:g})",
+        section="Order Management",
+        original_year=orig_yr,
+        original_month=orig_mo,
+        original_parent_id=disp.order_id,
+        original_location=f"Order Dispatch · {disp.order_code}",
+        image_preview_url=_primary_photo_url_for_model(db, order.model_id if order else None),
+        snapshot={
+            "dispatch": {
+                "dispatch_code": disp.dispatch_code,
+                "order_id": disp.order_id,
+                "order_code": disp.order_code,
+                "qty": float(disp.qty or 0.0),
+                "dispatch_date": disp.dispatch_date or "",
+                "by_name": disp.by_name or "",
+                "note": disp.note or "",
+                "extra_cols_json": getattr(disp, "extra_cols_json", "{}") or "{}",
+            }
+        },
+        actor=actor,
+    )
+    db.delete(disp)
+    write_audit_log(db, actor, "Dispatch moved to Recycle Bin", f"{disp.dispatch_code} · {disp.order_code}", request.client.host if request.client else "")
+    db.commit()
+    return {"deleted": dispatch_id, "recycle_bin_id": bin_item.id}
 
 
 # ---------------------------------------------------------------------------
@@ -2481,19 +2841,37 @@ def get_model_context(
 # ---------------------------------------------------------------------------
 
 
-def _sanitize_custom_columns(raw_cols: Any) -> list[dict[str, str]]:
+def _sanitize_custom_columns(raw_cols: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_cols, list):
         return []
-    clean_cols: list[dict[str, str]] = []
+    clean_cols: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
-    allowed_types = {"text", "number", "date", "currency", "select", "multiline", "sent_pcs", "image", "remarks"}
+    seen_labels: set[str] = set()
+    allowed_types = {
+        "text",
+        "number",
+        "date",
+        "quantity",
+        "currency",
+        "dropdown",
+        "select",
+        "checkbox",
+        "image",
+        "remarks",
+        "multiline",
+        "sent_pcs",
+    }
     for idx, c in enumerate(raw_cols):
         if not isinstance(c, dict):
             continue
         label = str(c.get("label") or "").strip()
         if not label:
             continue
-        key = str(c.get("key") or "").strip() or re.sub(r"[^a-z0-9_]+", "_", label.lower()).strip("_") or f"col_{idx + 1}"
+        lbl_norm = label.lower()
+        if lbl_norm in seen_labels:
+            continue
+        seen_labels.add(lbl_norm)
+        key = str(c.get("key") or "").strip() or re.sub(r"[^a-z0-9_]+", "_", lbl_norm).strip("_") or f"col_{idx + 1}"
         if key in seen_keys:
             suffix = 2
             while f"{key}_{suffix}" in seen_keys:
@@ -2501,14 +2879,28 @@ def _sanitize_custom_columns(raw_cols: Any) -> list[dict[str, str]]:
             key = f"{key}_{suffix}"
         seen_keys.add(key)
         ctype = str(c.get("type") or "text").strip().lower()
-        clean_cols.append(
-            {
-                "key": key,
-                "label": label,
-                "type": ctype if ctype in allowed_types else "text",
-                "is_standard": bool(c.get("is_standard") or key in STANDARD_COLUMN_KEYS),
-            }
-        )
+        if ctype == "select":
+            ctype = "dropdown"
+        col_obj: dict[str, Any] = {
+            "key": key,
+            "label": label,
+            "type": ctype if ctype in allowed_types else "text",
+            "is_standard": bool(c.get("is_standard") or key in STANDARD_COLUMN_KEYS),
+        }
+        raw_opts = c.get("options")
+        if isinstance(raw_opts, list):
+            opts = [str(o).strip() for o in raw_opts if str(o).strip()]
+            if opts:
+                col_obj["options"] = opts
+        elif isinstance(raw_opts, str) and raw_opts.strip():
+            col_obj["options"] = [x.strip() for x in raw_opts.split(",") if x.strip()]
+        try:
+            w = int(float(c.get("width") or 0))
+            if w > 0:
+                col_obj["width"] = max(72, min(700, w))
+        except (TypeError, ValueError):
+            pass
+        clean_cols.append(col_obj)
     return clean_cols
 
 
@@ -3396,11 +3788,23 @@ def list_monthly_sheet_rows(
         "costing_by": MonthlyOrderRow.costing_by,
         "updated_at": MonthlyOrderRow.updated_at,
     }
-    sort_col = sort_cols.get(sort_by, MonthlyOrderRow.row_order)
-    order_expr = sort_col.desc() if sort_dir.lower() == "desc" else sort_col.asc()
-
+    sort_col = sort_cols.get(sort_by)
     total = query.count()
-    rows = query.order_by(order_expr, MonthlyOrderRow.id.asc()).offset(offset).limit(limit).all()
+    if sort_col is not None:
+        order_expr = sort_col.desc() if sort_dir.lower() == "desc" else sort_col.asc()
+        rows = query.order_by(order_expr, MonthlyOrderRow.id.asc()).offset(offset).limit(limit).all()
+    else:
+        all_rows = query.order_by(MonthlyOrderRow.row_order.asc(), MonthlyOrderRow.id.asc()).all()
+        reverse = sort_dir.lower() == "desc"
+        def _dyn_key(r: MonthlyOrderRow):
+            v = _parse_json_dict(r.extra_cols_json).get(sort_by, "")
+            s = str(v or "")
+            try:
+                return (0, float(s))
+            except ValueError:
+                return (1, s.lower())
+        all_rows.sort(key=_dyn_key, reverse=reverse)
+        rows = all_rows[offset : offset + limit]
     tmap = _thumb_map_for_rows(db, rows)
     smap = _sent_entries_map_for_rows(db, [r.id for r in rows])
     return {
@@ -3803,7 +4207,7 @@ def delete_sent_entry(
         item_type="sent_entry",
         original_id=str(entry.id),
         item_name=f"{fmt_lbl} ({row.model_no or 'Row ' + str(row.row_order)})",
-        section="Sent PCS Entries",
+        section="Excel Manager",
         original_year=sheet.year if sheet else None,
         original_month=sheet.month if sheet else None,
         original_parent_id=row.id,
@@ -4007,7 +4411,7 @@ def export_monthly_sheet_excel(
     for c in sheet_cols:
         ckey = c["key"]
         ctype = c.get("type", "text")
-        if ckey == "image_url" or ctype == "image":
+        if ckey == "image_url" or (ctype == "image" and c.get("is_standard")):
             if include_images:
                 for i in range(1, max_imgs + 1):
                     export_cols.append(
@@ -4017,12 +4421,22 @@ def export_monthly_sheet_excel(
                             "type": "image",
                         }
                     )
+        elif ctype == "image":
+            if include_images:
+                export_cols.append({"key": ckey, "label": c["label"], "type": "image", "width": round(max(12.0, float(c.get("width") or 110) / 7.2), 1)})
         elif ckey == "sent_pieces" or ctype == "sent_pcs":
-            export_cols.append({"key": "sent_pieces", "label": c["label"], "type": "multiline", "width": 24})
+            export_cols.append({"key": "sent_pieces", "label": c["label"], "type": "multiline", "width": round(max(24.0, float(c.get("width") or 180) / 7.2), 1)})
         elif ckey == "remarks" or ctype == "remarks":
-            export_cols.append({"key": "remarks", "label": c["label"], "type": "multiline", "width": 26})
+            export_cols.append({"key": ckey, "label": c["label"], "type": "multiline", "width": round(max(24.0, float(c.get("width") or 180) / 7.2), 1)})
         else:
-            export_cols.append({"key": ckey, "label": c["label"], "type": ctype if ctype in {"text", "number", "currency", "date", "multiline"} else "text"})
+            col_ex: dict[str, Any] = {
+                "key": ckey,
+                "label": c["label"],
+                "type": ctype if ctype in {"text", "number", "quantity", "currency", "date", "checkbox", "multiline"} else "text",
+            }
+            if c.get("width"):
+                col_ex["width"] = round(max(10.0, float(c["width"]) / 7.2), 1)
+            export_cols.append(col_ex)
 
     export_cols.append({"key": "__sent_remarks", "label": "Sent PCS Remarks", "type": "multiline", "width": 24})
     export_cols.append({"key": "__remarks_history", "label": "Remarks History", "type": "multiline", "width": 34})

@@ -20,6 +20,9 @@ from .db import (
     CustomFieldConfig,
     Dispatch,
     ExcelRecord,
+    MaterialAllocation,
+    MaterialItem,
+    MaterialMovement,
     Model,
     MonthlyOrderRow,
     MonthlyOrderSheet,
@@ -34,11 +37,62 @@ from .db import (
     User,
     get_db,
 )
+from .security import has_permission
 from .storage import delete_photo_assets, storage_url
 
 router = APIRouter(prefix="/api", tags=["recycle-bin"])
 
 RETENTION_DAYS = 30
+BIN_SCOPE_SECTIONS: dict[str, frozenset[str]] = {
+    "excel_manager": frozenset({"Excel Manager", "Sent PCS Entries"}),
+    "sample_dispatch": frozenset({"Sample Dispatched Details"}),
+    "order_management": frozenset({"Order Management", "Orders", "Order Tracing", "Order Dispatches"}),
+}
+BIN_SCOPE_LABELS: dict[str, str] = {
+    "excel_manager": "Excel Manager Recycle Bin",
+    "sample_dispatch": "Sample Dispatched Details Recycle Bin",
+    "order_management": "Order Management Recycle Bin",
+}
+
+
+def _scope_sections(bin_scope: str | None) -> frozenset[str] | None:
+    if not bin_scope:
+        return None
+    clean = str(bin_scope).strip().lower()
+    if clean in BIN_SCOPE_SECTIONS:
+        return BIN_SCOPE_SECTIONS[clean]
+    return None
+
+
+def _check_bin_access(actor: User, bin_scope: str | None, action: str = "read") -> None:
+    """Enforce RBAC for both global and module-scoped independent Recycle Bins."""
+    if action == "delete_permanent":
+        if not has_permission(actor.role, "recycle_bin:delete_permanent"):
+            raise HTTPException(status_code=403, detail="Only Afzal (Owner) or authorized admins can permanently delete Recycle Bin items")
+        return
+    needed = "recycle_bin:read" if action == "read" else "recycle_bin:restore"
+    if has_permission(actor.role, needed):
+        return
+    scope = str(bin_scope or "").strip().lower()
+    if scope == "sample_dispatch" and has_permission(actor.role, "samples:write"):
+        return
+    if scope == "order_management" and (has_permission(actor.role, "orders:write") or has_permission(actor.role, "dispatch:write")):
+        return
+    if scope == "excel_manager" and has_permission(actor.role, "excel:import"):
+        return
+    raise HTTPException(status_code=403, detail="Not permitted to access this Recycle Bin")
+
+
+def _can_actor_restore_item(actor: User, item: RecycleBinItem) -> bool:
+    if has_permission(actor.role, "recycle_bin:restore"):
+        return True
+    if item.section in BIN_SCOPE_SECTIONS["sample_dispatch"] and has_permission(actor.role, "samples:write"):
+        return True
+    if item.section in BIN_SCOPE_SECTIONS["order_management"] and (has_permission(actor.role, "orders:write") or has_permission(actor.role, "dispatch:write")):
+        return True
+    if item.section in BIN_SCOPE_SECTIONS["excel_manager"] and has_permission(actor.role, "excel:import"):
+        return True
+    return False
 _STORAGE_ROOT_REF: Path | None = None
 _last_auto_purge_ts = 0.0
 _purge_lock = threading.Lock()
@@ -174,6 +228,26 @@ def _cleanup_asset_refs(db: Session, asset_refs: list[dict[str, Any]], storage_r
                 sroot = (storage_root / "samples").resolve()
                 target = (sroot / fname).resolve()
                 if target.is_relative_to(sroot) and target.is_file():
+                    try:
+                        target.unlink()
+                    except OSError:
+                        pass
+        elif kind == "order_image":
+            fname = Path(str(ref.get("filename") or "")).name
+            if fname:
+                oroot = (storage_root / "order_images").resolve()
+                target = (oroot / fname).resolve()
+                if target.is_relative_to(oroot) and target.is_file():
+                    try:
+                        target.unlink()
+                    except OSError:
+                        pass
+        elif kind == "custom_media":
+            fname = Path(str(ref.get("filename") or "")).name
+            if fname:
+                croot = (storage_root / "custom_media").resolve()
+                target = (croot / fname).resolve()
+                if target.is_relative_to(croot) and target.is_file():
                     try:
                         target.unlink()
                     except OSError:
@@ -492,6 +566,7 @@ def _restore_bin_item(db: Session, item: RecycleBinItem, actor: User, storage_ro
             sample_received_by=sd.get("sample_received_by") or "",
             remark_1=sd.get("remark_1") or "",
             remark_2=sd.get("remark_2") or "",
+            extra_images_json=sd.get("extra_images_json") or "[]",
             extra_cols_json=sd.get("extra_cols_json") or "{}",
             history_json=sd.get("history_json") or "[]",
             version=int(sd.get("version") or 1),
@@ -501,6 +576,66 @@ def _restore_bin_item(db: Session, item: RecycleBinItem, actor: User, storage_ro
         )
         db.add(obj)
         msg = f"Restored sample dispatch '{scode}'"
+
+    elif t == "sample_image":
+        sid = snap.get("sample_id") or item.original_parent_id
+        sample = db.query(SampleDispatch).filter(SampleDispatch.id == int(sid)).one_or_none() if sid else None
+        if sample is None:
+            raise HTTPException(status_code=404, detail="Parent sample dispatch record no longer exists. Restore the sample record first.")
+        img_entry = snap.get("image") or {}
+        if snap.get("is_primary"):
+            sample.sent_sample_image_path = str(img_entry.get("filename") or "")
+            sample.sent_sample_image_url = str(img_entry.get("url") or "")
+        else:
+            imgs = _parse_json_list(getattr(sample, "extra_images_json", "[]"))
+            if img_entry and not any(x.get("url") == img_entry.get("url") for x in imgs if isinstance(x, dict)):
+                imgs.append(img_entry)
+            sample.extra_images_json = json.dumps(imgs, ensure_ascii=False)
+        sample.updated_at = _utcnow()
+        msg = f"Restored image to sample '{sample.sample_code}'"
+
+    elif t == "order_image":
+        ocode = snap.get("order_code")
+        order = db.query(Order).filter(Order.order_code == ocode).one_or_none() if ocode else None
+        if order is None and item.original_parent_id:
+            order = db.query(Order).filter(Order.id == int(item.original_parent_id)).one_or_none()
+        if order is None:
+            raise HTTPException(status_code=404, detail="Parent order no longer exists. Restore the order first.")
+        img_entry = snap.get("image") or {}
+        cfg = _parse_json_dict(getattr(order, "image_config_json", "{}"))
+        custom_imgs = cfg.get("custom_images") if isinstance(cfg.get("custom_images"), list) else []
+        if img_entry and not any(x.get("url") == img_entry.get("url") for x in custom_imgs if isinstance(x, dict)):
+            custom_imgs.append(img_entry)
+        cfg["custom_images"] = custom_imgs
+        order.image_config_json = json.dumps(cfg, ensure_ascii=False)
+        order.updated_at = _utcnow()
+        msg = f"Restored image to order '{order.order_code}'"
+
+    elif t == "dispatch":
+        dd = snap.get("dispatch") or {}
+        order = None
+        if dd.get("order_code"):
+            order = db.query(Order).filter(Order.order_code == dd["order_code"]).one_or_none()
+        if order is None and dd.get("order_id"):
+            order = db.query(Order).filter(Order.id == int(dd["order_id"])).one_or_none()
+        if order is None:
+            raise HTTPException(status_code=404, detail="Parent order no longer exists. Restore the order first.")
+        dcode = str(dd.get("dispatch_code") or "")
+        if dcode and db.query(Dispatch.id).filter(Dispatch.dispatch_code == dcode).first():
+            raise HTTPException(status_code=409, detail=f"Dispatch '{dcode}' already exists")
+        db.add(
+            Dispatch(
+                dispatch_code=dcode or f"DSP-{item.id}",
+                order_id=order.id,
+                order_code=order.order_code,
+                qty=float(dd.get("qty") or 0.0),
+                dispatch_date=dd.get("dispatch_date") or "",
+                by_name=dd.get("by_name") or "",
+                note=dd.get("note") or "",
+                extra_cols_json=dd.get("extra_cols_json") or "{}",
+            )
+        )
+        msg = f"Restored dispatch '{dcode}' to order '{order.order_code}'"
 
     elif t == "pricing_record":
         pd = snap.get("pricing") or {}
@@ -559,6 +694,9 @@ def _restore_bin_item(db: Session, item: RecycleBinItem, actor: User, storage_ro
             status=od.get("status") or "Order Placed",
             notes=od.get("notes") or "",
             remarks=od.get("remarks") or "",
+            extra_cols_json=od.get("extra_cols_json") or "{}",
+            tracing_extra_cols_json=od.get("tracing_extra_cols_json") or "{}",
+            image_config_json=od.get("image_config_json") or "{}",
             version=int(od.get("version") or 1),
             created_by_uid=od.get("created_by_uid") or "",
             created_by_name=od.get("created_by_name") or "",
@@ -575,6 +713,7 @@ def _restore_bin_item(db: Session, item: RecycleBinItem, actor: User, storage_ro
                     dispatch_date=dd.get("dispatch_date") or "",
                     by_name=dd.get("by_name") or "",
                     note=dd.get("note") or "",
+                    extra_cols_json=dd.get("extra_cols_json") or "{}",
                 )
             )
         for fud in snap.get("follow_ups") or []:
@@ -786,16 +925,30 @@ def _restore_bin_item(db: Session, item: RecycleBinItem, actor: User, storage_ro
         else:
             cfg.columns_json = json.dumps(cols, ensure_ascii=False)
             cfg.updated_at = _utcnow()
-        target_cls = SampleDispatch if module_key == "sample_dispatches" else PricingRecord
-        for rid_str, val in values_by_id.items():
-            if not str(rid_str).isdigit():
-                continue
-            r = db.query(target_cls).filter(target_cls.id == int(rid_str)).one_or_none()
-            if r is None:
-                continue
-            extras = _parse_json_dict(r.extra_cols_json)
-            extras[col_key] = val
-            r.extra_cols_json = json.dumps(extras, ensure_ascii=False)
+        model_map: dict[str, tuple[Any, str]] = {
+            "sample_dispatches": (SampleDispatch, "extra_cols_json"),
+            "pricing_records": (PricingRecord, "extra_cols_json"),
+            "orders": (Order, "extra_cols_json"),
+            "order_tracing": (Order, "tracing_extra_cols_json"),
+            "dispatches": (Dispatch, "extra_cols_json"),
+            "models": (Model, "extra_cols_json"),
+            "materials": (MaterialItem, "extra_cols_json"),
+            "allocations": (MaterialAllocation, "extra_cols_json"),
+            "material_movements": (MaterialMovement, "extra_cols_json"),
+            "costings": (CostingRecord, "extra_cols_json"),
+            "excel_records": (ExcelRecord, "payload_json"),
+        }
+        if module_key in model_map:
+            target_cls, json_attr = model_map[module_key]
+            for rid_str, val in values_by_id.items():
+                if not str(rid_str).isdigit():
+                    continue
+                r = db.query(target_cls).filter(target_cls.id == int(rid_str)).one_or_none()
+                if r is None:
+                    continue
+                extras = _parse_json_dict(getattr(r, json_attr, "{}"))
+                extras[col_key] = val
+                setattr(r, json_attr, json.dumps(extras, ensure_ascii=False))
         msg = f"Restored custom column '{col_def.get('label', col_key)}'"
 
     else:
@@ -812,17 +965,26 @@ def _restore_bin_item(db: Session, item: RecycleBinItem, actor: User, storage_ro
 def list_recycle_bin(
     q: str | None = Query(None),
     section: str | None = Query(None),
+    bin_scope: str | None = Query(None),
     item_type: str | None = Query(None),
     year: int | None = Query(None),
     month: int | None = Query(None),
     status: str = Query("deleted"),  # deleted | restored | purged | all
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
-    _user: User = Depends(require_perm("recycle_bin:read")),
+    actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    _check_bin_access(actor, bin_scope, "read")
     purge_expired_recycle_bin(db, _storage_root())
+    scope_sections = _scope_sections(bin_scope)
+    if bin_scope and scope_sections is None:
+        raise HTTPException(status_code=400, detail=f"Unknown bin_scope: {bin_scope}")
     query = db.query(RecycleBinItem)
+    base_scope_q = db.query(RecycleBinItem)
+    if scope_sections is not None:
+        query = query.filter(RecycleBinItem.section.in_(list(scope_sections)))
+        base_scope_q = base_scope_q.filter(RecycleBinItem.section.in_(list(scope_sections)))
     if status in {"deleted", "restored", "purged"}:
         query = query.filter(RecycleBinItem.status == status)
     if section:
@@ -853,22 +1015,26 @@ def list_recycle_bin(
     )
     now = _utcnow()
     soon = now + timedelta(days=7)
-    active_deleted = int(db.query(func.count(RecycleBinItem.id)).filter(RecycleBinItem.status == "deleted").scalar() or 0)
+    active_deleted = int(base_scope_q.filter(RecycleBinItem.status == "deleted").count())
     expiring_soon = int(
-        db.query(func.count(RecycleBinItem.id))
-        .filter(RecycleBinItem.status == "deleted", RecycleBinItem.expires_at <= soon)
-        .scalar()
-        or 0
+        base_scope_q.filter(RecycleBinItem.status == "deleted", RecycleBinItem.expires_at <= soon).count()
     )
-    restored_count = int(db.query(func.count(RecycleBinItem.id)).filter(RecycleBinItem.status == "restored").scalar() or 0)
-    purged_count = int(db.query(func.count(RecycleBinItem.id)).filter(RecycleBinItem.status == "purged").scalar() or 0)
-    sections = sorted({r[0] for r in db.query(func.distinct(RecycleBinItem.section)).all() if r[0]})
-    years = sorted({int(r[0]) for r in db.query(func.distinct(RecycleBinItem.original_year)).all() if r[0]}, reverse=True)
+    restored_count = int(base_scope_q.filter(RecycleBinItem.status == "restored").count())
+    purged_count = int(base_scope_q.filter(RecycleBinItem.status == "purged").count())
+    sections_q = db.query(func.distinct(RecycleBinItem.section))
+    years_q = db.query(func.distinct(RecycleBinItem.original_year))
+    if scope_sections is not None:
+        sections_q = sections_q.filter(RecycleBinItem.section.in_(list(scope_sections)))
+        years_q = years_q.filter(RecycleBinItem.section.in_(list(scope_sections)))
+    sections = sorted({r[0] for r in sections_q.all() if r[0]})
+    years = sorted({int(r[0]) for r in years_q.all() if r[0]}, reverse=True)
     return {
         "items": [_bin_item_dict(i) for i in items],
         "total": total,
         "limit": limit,
         "offset": offset,
+        "bin_scope": bin_scope or "all",
+        "bin_label": BIN_SCOPE_LABELS.get(str(bin_scope or "").lower(), "Recycle Bin"),
         "retention_days": RETENTION_DAYS,
         "stats": {
             "deleted_count": active_deleted,
@@ -887,12 +1053,18 @@ def list_recycle_bin(
 def restore_recycle_bin_item(
     item_id: int,
     request: Request,
-    actor: User = Depends(require_perm("recycle_bin:restore")),
+    bin_scope: str | None = Query(None),
+    actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     item = db.query(RecycleBinItem).filter(RecycleBinItem.id == item_id).one_or_none()
     if item is None:
         raise HTTPException(status_code=404, detail="Recycle bin item not found")
+    scope_sections = _scope_sections(bin_scope)
+    if scope_sections is not None and item.section not in scope_sections:
+        raise HTTPException(status_code=403, detail="This item does not belong to this section's Recycle Bin")
+    if not _can_actor_restore_item(actor, item):
+        raise HTTPException(status_code=403, detail="Not permitted to restore this item")
     msg = _restore_bin_item(db, item, actor, _storage_root())
     write_audit_log(db, actor, "Recycle Bin restored", f"{item.section} · {item.item_name}", request.client.host if request.client else "")
     db.commit()
@@ -903,12 +1075,18 @@ def restore_recycle_bin_item(
 def restore_all_recycle_bin(
     request: Request,
     payload: dict[str, Any] | None = Body(default=None),
-    actor: User = Depends(require_perm("recycle_bin:restore")),
+    bin_scope: str | None = Query(None),
+    actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     body = payload or {}
+    eff_scope = bin_scope or body.get("bin_scope")
+    _check_bin_access(actor, eff_scope, "restore")
+    scope_sections = _scope_sections(eff_scope)
     raw_ids = body.get("ids")
     query = db.query(RecycleBinItem).filter(RecycleBinItem.status == "deleted")
+    if scope_sections is not None:
+        query = query.filter(RecycleBinItem.section.in_(list(scope_sections)))
     if isinstance(raw_ids, list) and raw_ids:
         ids = [int(x) for x in raw_ids if str(x).isdigit()]
         if ids:
@@ -918,14 +1096,17 @@ def restore_all_recycle_bin(
         "monthly_sheet": 1,
         "model": 1,
         "order": 1,
+        "sample_dispatch": 1,
         "monthly_row": 2,
         "monthly_column": 2,
         "custom_column": 2,
         "model_photo": 3,
+        "sample_image": 3,
+        "order_image": 3,
+        "dispatch": 3,
         "costing_paper": 3,
         "order_follow_up": 3,
         "sent_entry": 3,
-        "sample_dispatch": 3,
         "pricing_record": 3,
         "costing": 3,
         "excel_batch": 3,
@@ -944,7 +1125,7 @@ def restore_all_recycle_bin(
             errors.append({"id": it.id, "name": it.item_name, "error": exc.detail})
         except Exception as exc:
             errors.append({"id": it.id, "name": it.item_name, "error": str(exc)})
-    write_audit_log(db, actor, "Recycle Bin restore all", f"Restored {restored} item(s), {len(errors)} error(s)", request.client.host if request.client else "")
+    write_audit_log(db, actor, "Recycle Bin restore all", f"[{eff_scope or 'all'}] Restored {restored} item(s), {len(errors)} error(s)", request.client.host if request.client else "")
     db.commit()
     return {"restored_count": restored, "errors": errors}
 
@@ -953,16 +1134,21 @@ def restore_all_recycle_bin(
 def empty_recycle_bin(
     request: Request,
     confirm: bool = Query(False),
+    bin_scope: str | None = Query(None),
     actor: User = Depends(require_perm("recycle_bin:delete_permanent")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     if not confirm:
         raise HTTPException(status_code=400, detail="Confirmation required (confirm=true) to permanently delete all Recycle Bin items")
-    items = db.query(RecycleBinItem).filter(RecycleBinItem.status == "deleted").all()
+    query = db.query(RecycleBinItem).filter(RecycleBinItem.status == "deleted")
+    scope_sections = _scope_sections(bin_scope)
+    if scope_sections is not None:
+        query = query.filter(RecycleBinItem.section.in_(list(scope_sections)))
+    items = query.all()
     sroot = _storage_root()
     for item in items:
         _hard_delete_bin_item(db, item, actor.name, actor.uid, sroot)
-    write_audit_log(db, actor, "Recycle Bin emptied", f"Permanently deleted {len(items)} item(s)", request.client.host if request.client else "")
+    write_audit_log(db, actor, "Recycle Bin emptied", f"[{bin_scope or 'all'}] Permanently deleted {len(items)} item(s)", request.client.host if request.client else "")
     db.commit()
     return {"purged_count": len(items)}
 
@@ -971,6 +1157,7 @@ def empty_recycle_bin(
 def bulk_delete_permanent_recycle_bin(
     request: Request,
     payload: dict[str, Any] = Body(...),
+    bin_scope: str | None = Query(None),
     actor: User = Depends(require_perm("recycle_bin:delete_permanent")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -978,11 +1165,15 @@ def bulk_delete_permanent_recycle_bin(
     ids = [int(x) for x in raw_ids if str(x).isdigit()]
     if not ids:
         raise HTTPException(status_code=422, detail="Select at least one item to permanently delete")
-    items = db.query(RecycleBinItem).filter(RecycleBinItem.id.in_(ids), RecycleBinItem.status == "deleted").all()
+    query = db.query(RecycleBinItem).filter(RecycleBinItem.id.in_(ids), RecycleBinItem.status == "deleted")
+    scope_sections = _scope_sections(bin_scope or payload.get("bin_scope"))
+    if scope_sections is not None:
+        query = query.filter(RecycleBinItem.section.in_(list(scope_sections)))
+    items = query.all()
     sroot = _storage_root()
     for item in items:
         _hard_delete_bin_item(db, item, actor.name, actor.uid, sroot)
-    write_audit_log(db, actor, "Recycle Bin permanent delete", f"Permanently deleted {len(items)} selected item(s)", request.client.host if request.client else "")
+    write_audit_log(db, actor, "Recycle Bin permanent delete", f"[{bin_scope or 'all'}] Permanently deleted {len(items)} selected item(s)", request.client.host if request.client else "")
     db.commit()
     return {"purged_count": len(items)}
 
@@ -991,12 +1182,16 @@ def bulk_delete_permanent_recycle_bin(
 def delete_permanent_recycle_bin_item(
     item_id: int,
     request: Request,
+    bin_scope: str | None = Query(None),
     actor: User = Depends(require_perm("recycle_bin:delete_permanent")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     item = db.query(RecycleBinItem).filter(RecycleBinItem.id == item_id).one_or_none()
     if item is None:
         raise HTTPException(status_code=404, detail="Recycle bin item not found")
+    scope_sections = _scope_sections(bin_scope)
+    if scope_sections is not None and item.section not in scope_sections:
+        raise HTTPException(status_code=403, detail="This item does not belong to this section's Recycle Bin")
     if item.status != "deleted":
         raise HTTPException(status_code=409, detail=f"Cannot permanently delete an item with status '{item.status}'")
     _hard_delete_bin_item(db, item, actor.name, actor.uid, _storage_root())

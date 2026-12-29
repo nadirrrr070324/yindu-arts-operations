@@ -269,7 +269,7 @@ class FinalClientRequirementsTests(unittest.TestCase):
         # Verify list endpoint returns exact formatted display
         r_list = self.client.get(f"/api/monthly-sheets/{sid}/rows/{rid}/sent-entries", headers=self.emp)
         self.assertEqual(r_list.status_code, 200)
-        expected_text = "100 pcs - 12/12\n50 pcs - 18/12\n75 pcs - 20/12"
+        expected_text = "100 pcs - 12/12/2026\n50 pcs - 18/12/2026\n75 pcs - 20/12/2026"
         self.assertEqual(r_list.json()["display_text"], expected_text)
         self.assertEqual(r_list.json()["total_qty"], 225.0)
 
@@ -499,6 +499,158 @@ class FinalClientRequirementsTests(unittest.TestCase):
         self.assertEqual(r_purge.status_code, 200, r_purge.text)
         self.assertGreaterEqual(r_purge.json()["purged_count"], 1)
         self.assertFalse(disk_path.exists(), "Unreferenced disk file should be deleted after 30-day permanent purge")
+
+    def test_07_universal_columns_image_positioning_and_three_independent_bins(self) -> None:
+        # 1. Independent custom columns with SAME column label across Orders, Order Dispatch & Order Tracing
+        r_oc = self.client.put(
+            "/api/custom-fields/orders",
+            headers=self.owner,
+            json={
+                "columns": [
+                    {"key": "tracking_ref", "label": "Tracking Details", "type": "text", "width": 190},
+                    {"key": "urgent_flag", "label": "Urgent", "type": "checkbox"},
+                    {"key": "priority", "label": "Priority", "type": "dropdown", "options": ["High", "Normal"]},
+                    {"key": "ref_img", "label": "Ref Photo", "type": "image"},
+                ],
+                "column_order": ["order_code", "image", "model_no", "tracking_ref"],
+            },
+        )
+        self.assertEqual(r_oc.status_code, 200, r_oc.text)
+        # Same label allowed in Order Dispatch independently with DIFFERENT type
+        r_dc = self.client.put(
+            "/api/custom-fields/dispatches",
+            headers=self.owner,
+            json={"columns": [{"key": "tracking_ref", "label": "Tracking Details", "type": "multiline"}]},
+        )
+        self.assertEqual(r_dc.status_code, 200, r_dc.text)
+        # Duplicate label WITHIN the same module rejected (422)
+        r_dup = self.client.put(
+            "/api/custom-fields/orders",
+            headers=self.owner,
+            json={"columns": [{"key": "a", "label": "DupCol", "type": "text"}, {"key": "b", "label": "dupcol", "type": "number"}]},
+        )
+        self.assertEqual(r_dup.status_code, 422, r_dup.text)
+
+        # Same column works independently in Order Tracing, Models, Materials, Costings, Allocations, Excel Records
+        for mkey in ("order_tracing", "models", "materials", "allocations", "material_movements", "costings", "excel_records"):
+            r_mk = self.client.put(
+                f"/api/custom-fields/{mkey}",
+                headers=self.owner,
+                json={"columns": [{"key": "tracking_ref", "label": "Tracking Details", "type": "text"}]},
+            )
+            self.assertEqual(r_mk.status_code, 200, f"{mkey} failed: {r_mk.text}")
+
+        # Upload image into custom column & resize width
+        r_up = self.client.post(
+            "/api/custom-fields/orders/upload-image",
+            headers=self.owner,
+            files={"file": ("custom.png", _png_bytes((255, 180, 0)), "image/png")},
+        )
+        self.assertEqual(r_up.status_code, 200, r_up.text)
+        custom_img_url = r_up.json()["url"]
+
+        r_w = self.client.patch("/api/custom-fields/orders/widths", headers=self.owner, json={"widths": {"tracking_ref": 240}})
+        self.assertEqual(r_w.status_code, 200, r_w.text)
+        self.assertEqual(r_w.json()["widths"]["tracking_ref"], 240)
+
+        # 2. Order custom cols + Order image positioning + export verification
+        r_ord = self.client.post(
+            "/api/orders",
+            headers=self.owner,
+            json={
+                "model_no": "FCR-100",
+                "required_qty": 15,
+                "unit": "pcs",
+                "customer": "Royal Looms",
+                "extra_cols": {"tracking_ref": "ORD-TRK-99", "urgent_flag": True, "priority": "High", "ref_img": custom_img_url},
+                "image_config": {"width_px": 110, "height_px": 95, "align_h": "right", "align_v": "bottom", "offset_x": 6, "offset_y": 4},
+            },
+        )
+        self.assertEqual(r_ord.status_code, 201, r_ord.text)
+        ocode = r_ord.json()["order"]["order_code"]
+        oid = r_ord.json()["order"]["id"]
+
+        # Inline cell edit & rename column preserves value
+        r_cell = self.client.patch(f"/api/custom-fields/orders/record/{oid}", headers=self.owner, json={"key": "tracking_ref", "value": "ORD-TRK-100"})
+        self.assertEqual(r_cell.status_code, 200, r_cell.text)
+        r_ren = self.client.put(
+            "/api/custom-fields/orders",
+            headers=self.owner,
+            json={
+                "columns": [
+                    {"key": "tracking_ref", "label": "Order Tracking Ref", "type": "text", "width": 240},
+                    {"key": "urgent_flag", "label": "Urgent", "type": "checkbox"},
+                    {"key": "priority", "label": "Priority", "type": "dropdown", "options": ["High", "Normal"]},
+                    {"key": "ref_img", "label": "Ref Photo", "type": "image"},
+                ]
+            },
+        )
+        self.assertEqual(r_ren.status_code, 200, r_ren.text)
+        r_oexp = self.client.get("/api/orders/export?include_images=true", headers=self.owner)
+        self.assertEqual(r_oexp.status_code, 200, r_oexp.text)
+        wb_o, media_o, _ = _xlsx_inspect(r_oexp.content)
+        self.assertGreaterEqual(len(media_o), 3)  # 2 model images + 1 custom ref image
+        o_headers = [wb_o.active.cell(row=1, column=c).value for c in range(1, wb_o.active.max_column + 1)]
+        self.assertIn("Order Tracking Ref", o_headers)
+        o_text = "\n".join(str(cell.value or "") for row in wb_o.active.iter_rows() for cell in row)
+        self.assertIn("ORD-TRK-100", o_text)
+
+        # 3. Model photo reordering: move last image to first position
+        r_m = self.client.get("/api/models/FCR-100", headers=self.owner)
+        orig_ids = [p["id"] for p in r_m.json()["model"]["photos"]]
+        self.assertEqual(len(orig_ids), 2)
+        reversed_ids = list(reversed(orig_ids))
+        r_re = self.client.patch("/api/models/FCR-100/photos/reorder", headers=self.owner, json={"photo_ids": reversed_ids})
+        self.assertEqual(r_re.status_code, 200, r_re.text)
+        self.assertEqual([p["id"] for p in r_re.json()["model"]["photos"]], reversed_ids)
+
+        # 4. Three STRICTLY INDEPENDENT Recycle Bins
+        # Delete 1 Excel Manager row, 1 Sample Dispatch, 1 Order Dispatch
+        r_sh = self.client.post("/api/monthly-sheets", headers=self.owner, json={"year": 2026, "month": 11, "title": "Bin Test Nov"})
+        sh_id = r_sh.json()["sheet"]["id"]
+        r_mr = self.client.post(f"/api/monthly-sheets/{sh_id}/rows", headers=self.owner, json={"model_no": "FCR-100", "quantity": "7"})
+        mr_id = r_mr.json()["row"]["id"]
+        self.assertEqual(self.client.delete(f"/api/monthly-sheets/{sh_id}/rows/{mr_id}", headers=self.owner).status_code, 200)
+
+        r_sd = self.client.post("/api/sample-dispatches", headers=self.owner, json={"model_no": "FCR-100", "factory_name": "Bin Sample Factory"})
+        sd_id = r_sd.json()["sample"]["id"]
+        self.assertEqual(self.client.delete(f"/api/sample-dispatches/{sd_id}", headers=self.owner).status_code, 200)
+
+        r_disp = self.client.post("/api/dispatches", headers=self.owner, json={"order_code": ocode, "qty": 3, "dispatch_date": "2026-12-20", "note": "Bin dispatch test"})
+        disp_id = r_disp.json()["dispatch"]["id"]
+        self.assertEqual(self.client.delete(f"/api/dispatches/{disp_id}", headers=self.owner).status_code, 200)
+
+        excel_bin = self.client.get("/api/recycle-bin?bin_scope=excel_manager&status=deleted", headers=self.owner).json()["items"]
+        sample_bin = self.client.get("/api/recycle-bin?bin_scope=sample_dispatch&status=deleted", headers=self.owner).json()["items"]
+        order_bin = self.client.get("/api/recycle-bin?bin_scope=order_management&status=deleted", headers=self.owner).json()["items"]
+
+        # Verify ZERO mixing across the 3 bins
+        self.assertTrue(all(x["section"] in {"Excel Manager", "Sent PCS Entries"} for x in excel_bin))
+        self.assertTrue(all(x["section"] == "Sample Dispatched Details" for x in sample_bin))
+        self.assertTrue(all(x["section"] in {"Order Management", "Orders", "Order Tracing", "Order Dispatches"} for x in order_bin))
+        self.assertTrue(any(x["item_type"] == "sample_dispatch" for x in sample_bin))
+        self.assertTrue(any(x["item_type"] == "dispatch" for x in order_bin))
+        self.assertFalse(any(x["item_type"] == "sample_dispatch" for x in order_bin))
+        self.assertFalse(any(x["item_type"] == "dispatch" for x in sample_bin))
+        self.assertFalse(any(x["item_type"] == "sample_dispatch" for x in excel_bin))
+
+        # Restoring ALL in sample_dispatch bin leaves order_management bin untouched!
+        r_ra = self.client.post("/api/recycle-bin/restore-all?bin_scope=sample_dispatch", headers=self.owner, json={})
+        self.assertEqual(r_ra.status_code, 200, r_ra.text)
+        self.assertGreaterEqual(r_ra.json()["restored_count"], 1)
+        order_bin_after = self.client.get("/api/recycle-bin?bin_scope=order_management&status=deleted", headers=self.owner).json()["items"]
+        self.assertTrue(any(x["item_type"] == "dispatch" for x in order_bin_after))
+
+        # Restore sample dispatch is actually back in normal view
+        r_slist = self.client.get("/api/sample-dispatches?factory_name=Bin%20Sample%20Factory", headers=self.owner)
+        self.assertEqual(len(r_slist.json()["items"]), 1)
+
+        # Materials Excel export works with custom columns
+        r_matexp = self.client.get("/api/materials/export", headers=self.owner)
+        self.assertEqual(r_matexp.status_code, 200, r_matexp.text)
+        wb_mat, _, _ = _xlsx_inspect(r_matexp.content)
+        mat_headers = [wb_mat.active.cell(row=1, column=c).value for c in range(1, wb_mat.active.max_column + 1)]
+        self.assertIn("Tracking Details", mat_headers)
 
 
 if __name__ == "__main__":

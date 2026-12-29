@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  ArrowUpDown,
   CheckCircle2,
   ClipboardList,
   Download,
@@ -28,6 +29,7 @@ import {
 } from '../lib/api.js'
 import { useUnsavedChanges } from '../lib/navigation.jsx'
 import { ORDER_UNITS, fmtDate, fmtINR, todayISO, useStore } from '../lib/store.jsx'
+import { AddColumnButton, DynamicCellInput, DynamicColumnManagerModal, DynamicFormFields, ResizableTh, useModuleColumns } from '../components/DynamicColumns.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
 import { RemarksButton, RemarksModal } from '../components/RemarksPanel.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
@@ -96,6 +98,11 @@ export default function OrderTracing({ go }) {
   const canCreate = can('orders:write')
   const canFollowUp = can('orders:followup') || canCreate
   const canDispatch = can('dispatch:write')
+  const tracingCols = useModuleColumns('order_tracing')
+  const customCols = tracingCols.columns
+  const [colModalOpen, setColModalOpen] = useState(false)
+  const [sortBy, setSortBy] = useState('')
+  const [sortDir, setSortDir] = useState('asc')
 
   const [orders, setOrders] = useState([])
   const [loading, setLoading] = useState(false)
@@ -141,6 +148,9 @@ export default function OrderTracing({ go }) {
       })
       const list = res.items || []
       setOrders(list)
+      if (res.custom_columns) tracingCols.setColumns(res.custom_columns)
+      if (res.custom_widths) tracingCols.setWidths(res.custom_widths)
+      if (res.column_order) tracingCols.setColumnOrder(res.column_order)
       setSelectedOrder((prev) => (prev ? list.find((x) => x.id === prev.id) || null : null))
       if (list.length) {
         apiFetchRemarksBatch('order', list.map((x) => x.order_code))
@@ -160,6 +170,24 @@ export default function OrderTracing({ go }) {
     const t = setTimeout(loadData, 150)
     return () => clearTimeout(t)
   }, [loadData])
+
+  const sortedOrders = useMemo(() => {
+    if (!sortBy) return orders
+    const mult = sortDir === 'desc' ? -1 : 1
+    return [...orders].sort((a, b) => {
+      const va = sortBy.startsWith('ext:') ? (a.tracing_extra_cols?.[sortBy.slice(4)] ?? '') : (a[sortBy] ?? '')
+      const vb = sortBy.startsWith('ext:') ? (b.tracing_extra_cols?.[sortBy.slice(4)] ?? '') : (b[sortBy] ?? '')
+      const na = Number(va)
+      const nb = Number(vb)
+      if (va !== '' && vb !== '' && Number.isFinite(na) && Number.isFinite(nb)) return (na - nb) * mult
+      return String(va).localeCompare(String(vb)) * mult
+    })
+  }, [orders, sortBy, sortDir])
+
+  const toggleSort = (key) => {
+    if (sortBy === key) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    else { setSortBy(key); setSortDir('asc') }
+  }
 
   const stats = useMemo(() => {
     const totalVal = orders.reduce((s, o) => s + Number(o.total_value || 0), 0)
@@ -277,6 +305,9 @@ export default function OrderTracing({ go }) {
             <button type="button" className={btnGhost} disabled={!orders.length || exporting} onClick={exportExcel}>
               {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Export Excel (with Images)
             </button>
+            {canFollowUp && (
+              <AddColumnButton count={customCols.length} onClick={() => setColModalOpen(true)} />
+            )}
             {canCreate && (
               <button
                 type="button"
@@ -345,11 +376,24 @@ export default function OrderTracing({ go }) {
                   <th>Placed / Assigned</th>
                   <th>Status</th>
                   <th>Follow-Ups</th>
+                  {customCols.map((c) => (
+                    <ResizableTh
+                      key={c.key}
+                      colKey={c.key}
+                      width={tracingCols.widthOf(c.key, 150)}
+                      onResize={canFollowUp ? tracingCols.saveWidth : undefined}
+                    >
+                      <button type="button" onClick={() => toggleSort(`ext:${c.key}`)} className="inline-flex items-center gap-1 hover:text-orange-700">
+                        <span>{c.label}</span>
+                        <ArrowUpDown size={11} className={sortBy === `ext:${c.key}` ? 'text-orange-600' : 'text-slate-400'} />
+                      </button>
+                    </ResizableTh>
+                  ))}
                   <th className="!text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {orders.map((o) => (
+                {sortedOrders.map((o) => (
                   <tr key={o.id}>
                     <td className="font-mono text-[11.5px] font-bold text-slate-900">{o.order_code}</td>
                     <td>
@@ -395,6 +439,20 @@ export default function OrderTracing({ go }) {
                         <MessageSquarePlus size={12} /> {o.follow_up_count} Log{o.follow_up_count === 1 ? '' : 's'}
                       </button>
                     </td>
+                    {customCols.map((c) => (
+                      <td key={c.key}>
+                        <DynamicCellInput
+                          column={c}
+                          value={o.tracing_extra_cols?.[c.key] ?? ''}
+                          disabled={!canFollowUp}
+                          onSave={async (v) => {
+                            setOrders((prev) => prev.map((x) => (x.id === o.id ? { ...x, tracing_extra_cols: { ...(x.tracing_extra_cols || {}), [c.key]: v } } : x)))
+                            await tracingCols.updateCell(o.id, c.key, v)
+                          }}
+                          onUploadImage={tracingCols.uploadImage}
+                        />
+                      </td>
+                    ))}
                     <td className="!text-right">
                       <span className="inline-flex items-center gap-1">
                         <RemarksButton
@@ -436,7 +494,10 @@ export default function OrderTracing({ go }) {
                             <Pencil size={12} />
                           </button>
                         )}
-                        {canCreate && (
+                        {canFollowUp && (
+              <AddColumnButton count={customCols.length} onClick={() => setColModalOpen(true)} />
+            )}
+            {canCreate && (
                           <button
                             type="button"
                             className={`${btnSmall} hover:!border-rose-300 hover:!bg-rose-50 hover:!text-rose-700`}
@@ -533,6 +594,15 @@ export default function OrderTracing({ go }) {
             <Field label="Remarks" className="sm:col-span-2">
               <input className={inputCls} value={orderForm.notes} onChange={(e) => { setOrderDirty(true); setOrderForm({ ...orderForm, notes: e.target.value }) }} />
             </Field>
+            <DynamicFormFields
+              columns={customCols}
+              values={orderForm.tracing_extra_cols || {}}
+              onChange={(k, v) => {
+                setOrderDirty(true)
+                setOrderForm((p) => ({ ...p, tracing_extra_cols: { ...(p.tracing_extra_cols || {}), [k]: v } }))
+              }}
+              onUploadImage={tracingCols.uploadImage}
+            />
             <div className="flex flex-col justify-end rounded-xl border border-orange-200 bg-orange-50 px-3 py-2 text-right">
               <span className="text-[10px] font-bold uppercase tracking-wider text-orange-700">Total Order Value</span>
               <span className="font-mono text-[17px] font-bold text-slate-900">{fmtINR(liveOrderTotal)}</span>
@@ -641,7 +711,10 @@ export default function OrderTracing({ go }) {
                               <Pencil size={11} />
                             </button>
                           )}
-                          {canCreate && (
+                          {canFollowUp && (
+              <AddColumnButton count={customCols.length} onClick={() => setColModalOpen(true)} />
+            )}
+            {canCreate && (
                             <button type="button" className={btnSmall} onClick={async () => { await apiDeleteFollowUp(fu.id); await loadData() }}>
                               <Trash2 size={11} />
                             </button>
@@ -710,6 +783,15 @@ export default function OrderTracing({ go }) {
         defaultType={remarkTarget?.defaultType || 'general'}
         allowedTypes={remarkTarget?.allowedTypes || null}
         title={remarkTarget?.title}
+      />
+
+      <DynamicColumnManagerModal
+        open={colModalOpen}
+        title="Custom Columns · Order Tracing & Follow-Up"
+        sub="Independent unlimited columns for Order Tracing — completely separate from Order Management and Order Dispatch."
+        columns={customCols}
+        onSave={tracingCols.saveColumns}
+        onClose={() => setColModalOpen(false)}
       />
 
       {confirmDelete && (

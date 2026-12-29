@@ -236,6 +236,7 @@ def model_dict(model: Model, photos: list[Photo] | None = None) -> dict[str, Any
         "cost": model.cost or 0,
         "description": model.description or "",
         "remarks": getattr(model, "remarks", "") or "",
+        "extra_cols": _safe_json_obj(getattr(model, "extra_cols_json", "{}")),
         "ai_metadata": ai_meta,
         "qr_id": model.qr_id,
         "qr_payload": qr_payload(model),
@@ -552,6 +553,7 @@ def _filter_models_query(
             Model.material.ilike(pattern),
             Model.description.ilike(pattern),
             Model.remarks.ilike(pattern),
+            Model.extra_cols_json.ilike(pattern),
             Model.qr_id.ilike(pattern),
         ]
         if remark_model_nos:
@@ -772,11 +774,16 @@ def export_models_excel(
             {"key": "created_at", "label": "Created At", "type": "date", "width": 14},
         ]
     )
+    from .final_routes import _export_custom_col_defs, _get_custom_cols
+
+    custom_cols = _get_custom_cols(db, "models")
+    columns.extend(_export_custom_col_defs(custom_cols))
 
     export_rows: list[dict[str, Any]] = []
     for model in models:
         model_photos = grouped.get(model.id, [])
         hist_list = remarks_map.get(model.model_no, [])
+        m_extras = _safe_json_obj(getattr(model, "extra_cols_json", "{}"))
         row_obj: dict[str, Any] = {
             "model_no": model.model_no,
             "name": model.name,
@@ -792,6 +799,8 @@ def export_models_excel(
             "model_date": getattr(model, "model_date", "") or "",
             "created_at": model.created_at.date().isoformat() if model.created_at else "",
         }
+        for c in custom_cols:
+            row_obj[f"__ext_{c['key']}"] = m_extras.get(c["key"], "")
         if include_images:
             for i in range(1, max_photos + 1):
                 if i <= len(model_photos):
@@ -900,6 +909,10 @@ def update_model(
     if "model_date" in payload and payload["model_date"] is not None:
         raw_md = str(payload["model_date"]).strip()
         model.model_date = normalize_date(raw_md) or raw_md
+    if "extra_cols" in payload and isinstance(payload["extra_cols"], dict):
+        cur_ext = _safe_json_obj(getattr(model, "extra_cols_json", "{}"))
+        cur_ext.update({str(k): "" if v is None else v for k, v in payload["extra_cols"].items()})
+        model.extra_cols_json = json.dumps(cur_ext, ensure_ascii=False)
     if "cost" in payload and payload["cost"] is not None:
         try:
             model.cost = float(payload["cost"])
@@ -1146,6 +1159,14 @@ def reorder_model_photos(
         p.sort_order = idx
     model.updated_at = datetime.now(timezone.utc)
     db.commit()
+    invalidate_photo_matrix_cache()
+    try:
+        rag.upsert_parent_docs([(model, ordered)], STORAGE_ROOT)
+    except Exception:
+        try:
+            rag.upsert_parent_docs([(model, ordered)])
+        except Exception:
+            pass
     return {"model": model_dict(model, ordered), "qr_payload": qr_payload(model)}
 
 
@@ -2950,9 +2971,27 @@ def export_excel_records(
             {"key": "status", "label": "Status", "type": "text"},
             {"key": "remarks", "label": "Remarks", "type": "multiline"},
             {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
-            *[{"key": f"__ext_{h}", "label": h, "type": "text"} for h in extra_headers],
         ]
     )
+    from .final_routes import _get_custom_cols
+
+    excel_cf_cols = _get_custom_cols(db, "excel_records")
+    excel_cf_by_key = {str(c.get("key")): c for c in excel_cf_cols if isinstance(c, dict)}
+    for h in extra_headers:
+        cf = excel_cf_by_key.get(h)
+        ctype = str(cf.get("type") or "text").lower() if cf else "text"
+        ex_t = ctype if ctype in {"text", "number", "currency", "quantity", "date", "image", "checkbox", "multiline"} else "text"
+        col_def: dict[str, Any] = {"key": f"__ext_{h}", "label": cf.get("label", h) if cf else h, "type": ex_t}
+        if cf and cf.get("width"):
+            col_def["width"] = round(max(10.0, float(cf["width"]) / 7.2), 1)
+        columns.append(col_def)
+    for c in excel_cf_cols:
+        ck = str(c.get("key") or "")
+        if ck and ck not in seen_extra:
+            ctype = str(c.get("type") or "text").lower()
+            ex_t = ctype if ctype in {"text", "number", "currency", "quantity", "date", "image", "checkbox", "multiline"} else "text"
+            columns.append({"key": f"__ext_{ck}", "label": c.get("label", ck), "type": ex_t})
+            extra_headers.append(ck)
 
     export_rows: list[dict[str, Any]] = []
     for rec in enriched:

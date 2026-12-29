@@ -4,6 +4,7 @@ import { CalendarRange, ChevronLeft, ChevronRight, Download, Filter, LayoutGrid,
 import { apiFetchModelsPage } from '../lib/api.js'
 import { CATEGORIES } from '../lib/seed.js'
 import { fmtDate, fmtINR, useStore } from '../lib/store.jsx'
+import { AddColumnButton, DynamicCellInput, DynamicColumnManagerModal, ResizableTh, useModuleColumns } from '../components/DynamicColumns.jsx'
 import { AiImageSearchModal } from '../components/ModelPicker.jsx'
 import { Badge, EmptyState, PageHeader, btnGhost, btnPrimary, btnSmall } from '../components/ui.jsx'
 
@@ -53,6 +54,9 @@ export default function Catalogue({ go, query, setQuery }) {
   const [exporting, setExporting] = useState(false)
   const [aiSearchOpen, setAiSearchOpen] = useState(false)
   const [serverPage, setServerPage] = useState({ loading: false, items: [], total: 0, facets: null })
+  const modelCols = useModuleColumns('models')
+  const [colModalOpen, setColModalOpen] = useState(false)
+  const canWrite = can('catalogue:write')
 
   const isOnline = backend?.status === 'online'
 
@@ -230,6 +234,9 @@ export default function Catalogue({ go, query, setQuery }) {
             >
               <Sparkles size={15} /> AI Image Search
             </button>
+            {canWrite && (
+              <AddColumnButton count={modelCols.columns.length} onClick={() => setColModalOpen(true)} />
+            )}
             {can('catalogue:write') && (
               <button type="button" className={btnGhost} onClick={() => go('add-model')}>
                 <Upload size={14} /> Bulk Upload
@@ -556,6 +563,11 @@ export default function Catalogue({ go, query, setQuery }) {
                     <th scope="col">Remarks</th>
                     <th scope="col">Photos</th>
                     <th scope="col">Cost</th>
+                    {modelCols.columns.map((c) => (
+                      <ResizableTh key={c.key} colKey={c.key} width={modelCols.widthOf(c.key, 145)} onResize={canWrite ? modelCols.saveWidth : undefined}>
+                        {c.label}
+                      </ResizableTh>
+                    ))}
                     <th scope="col" className="!text-right">Action</th>
                   </tr>
                 </thead>
@@ -577,6 +589,23 @@ export default function Catalogue({ go, query, setQuery }) {
                       <td className="max-w-[180px] truncate text-[12px] text-slate-600">{m.remarks || '—'}</td>
                       <td className="font-mono tabular-nums">{m.photoCount ?? m.photos.length}</td>
                       <td className="font-mono font-bold text-slate-900 tabular-nums">{fmtINR(m.cost)}</td>
+                      {modelCols.columns.map((c) => (
+                        <td key={c.key} onClick={(e) => e.stopPropagation()}>
+                          <DynamicCellInput
+                            column={c}
+                            value={m.extra_cols?.[c.key] ?? ''}
+                            disabled={!canWrite}
+                            onSave={async (v) => {
+                              await modelCols.updateCell(m.apiId || m.modelNo, c.key, v)
+                              setServerPage((prev) => ({
+                                ...prev,
+                                items: prev.items.map((x) => (x.id === m.id ? { ...x, extra_cols: { ...(x.extra_cols || {}), [c.key]: v } } : x)),
+                              }))
+                            }}
+                            onUploadImage={modelCols.uploadImage}
+                          />
+                        </td>
+                      ))}
                       <td className="!text-right">
                         <span className="inline-flex items-center gap-1.5">
                           {can('catalogue:write') && (
@@ -650,6 +679,15 @@ export default function Catalogue({ go, query, setQuery }) {
           </button>
         </nav>
       )}
+
+      <DynamicColumnManagerModal
+        open={colModalOpen}
+        title="Custom Columns · Model Library"
+        sub="Independent unlimited columns shown in Model Library table view and Excel exports."
+        columns={modelCols.columns}
+        onSave={modelCols.saveColumns}
+        onClose={() => setColModalOpen(false)}
+      />
 
       <AiImageSearchModal
         open={aiSearchOpen}

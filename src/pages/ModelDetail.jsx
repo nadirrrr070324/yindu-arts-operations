@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, Camera, ChevronLeft, ChevronRight, Download, Expand, History, ImagePlus, IndianRupee, Layers, Loader2, PackageCheck, Pencil, Printer, QrCode, RefreshCw, Search, Trash2, X } from 'lucide-react'
+import { ArrowLeft, Camera, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Download, Expand, GripVertical, History, ImagePlus, IndianRupee, Layers, Loader2, PackageCheck, Pencil, Printer, QrCode, RefreshCw, Search, Star, Trash2, X } from 'lucide-react'
 import { CATEGORIES } from '../lib/seed.js'
 import { apiFetchModelHistory, apiFetchWorkCategories, apiGetModel, apiGetModelContext, apiSaveModelWorkCategories } from '../lib/api.js'
 import { filesToDataURLs } from '../lib/clip.js'
@@ -29,6 +29,7 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
   const [removingPhotoIdx, setRemovingPhotoIdx] = useState(-1)
   const [replacingPhotoIdx, setReplacingPhotoIdx] = useState(-1)
   const [reorderingPhotos, setReorderingPhotos] = useState(false)
+  const [dragPhotoIdx, setDragPhotoIdx] = useState(-1)
   const [zoomOpen, setZoomOpen] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [edit, setEdit] = useState(null)
@@ -182,24 +183,25 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
     }
   }
 
-  const movePhoto = async (idx, delta) => {
+  const movePhotoTo = async (fromIdx, toIdx) => {
     const len = model.photos?.length || 0
-    const target = idx + delta
-    if (target < 0 || target >= len || reorderingPhotos) return
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= len || toIdx >= len || reorderingPhotos) return
     const order = Array.from({ length: len }, (_, i) => i)
-    const [moved] = order.splice(idx, 1)
-    order.splice(target, 0, moved)
+    const [moved] = order.splice(fromIdx, 1)
+    order.splice(toIdx, 0, moved)
     setReorderingPhotos(true)
     try {
       const updated = await reorderModelPhotos(model.id, order, model)
       if (updated) setFetchedModel(updated)
-      setPhotoIdx(target)
+      setPhotoIdx(toIdx)
     } catch (err) {
       showToast(err?.message || 'Could not reorder photographs.')
     } finally {
       setReorderingPhotos(false)
     }
   }
+
+  const movePhoto = (idx, delta) => movePhotoTo(idx, idx + delta)
 
   const saveEdit = async (ev) => {
     ev.preventDefault()
@@ -354,18 +356,34 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
 
             <div className="mt-3.5 flex flex-wrap gap-2.5">
               {model.photos.map((src, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  onClick={() => setPhotoIdx(i)}
-                  aria-label={`Photo ${i + 1}`}
-                  aria-current={i === activeIdx ? 'true' : undefined}
-                  className={`h-14 w-16 overflow-hidden rounded-xl border-2 bg-slate-50 p-0.5 transition sm:h-16 sm:w-[88px] ${
-                    i === activeIdx ? 'border-orange-600 shadow-sm ring-2 ring-orange-500/20' : 'border-transparent opacity-75 hover:opacity-100'
+                <div
+                  key={`${src}-${i}`}
+                  draggable={can('catalogue:write') && model.photos.length > 1}
+                  onDragStart={() => setDragPhotoIdx(i)}
+                  onDragOver={(e) => {
+                    if (can('catalogue:write')) e.preventDefault()
+                  }}
+                  onDrop={() => {
+                    if (dragPhotoIdx >= 0 && dragPhotoIdx !== i) movePhotoTo(dragPhotoIdx, i)
+                    setDragPhotoIdx(-1)
+                  }}
+                  className={`relative rounded-xl border-2 bg-slate-50 p-0.5 transition ${
+                    i === activeIdx ? 'border-orange-600 shadow-sm ring-2 ring-orange-500/20' : 'border-transparent opacity-85 hover:opacity-100'
                   }`}
                 >
-                  <img src={src} alt="" className="h-full w-full rounded-lg object-contain" />
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setPhotoIdx(i)}
+                    aria-label={`Photo ${i + 1}`}
+                    aria-current={i === activeIdx ? 'true' : undefined}
+                    className="block h-14 w-16 overflow-hidden rounded-lg sm:h-16 sm:w-[88px]"
+                  >
+                    <img src={src} alt="" className="h-full w-full rounded-lg object-contain" />
+                  </button>
+                  <span className={`pointer-events-none absolute left-1 top-1 rounded px-1 py-0.5 font-mono text-[9px] font-bold text-white ${i === 0 ? 'bg-orange-600' : 'bg-slate-900/75'}`}>
+                    {i === 0 ? 'Primary' : `#${i + 1}`}
+                  </span>
+                </div>
               ))}
               {can('catalogue:write') && (
                 <button
@@ -377,6 +395,44 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
                 </button>
               )}
             </div>
+
+            {can('catalogue:write') && model.photos.length > 1 && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px]">
+                <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
+                  <GripVertical size={12} className="text-slate-400" /> Photo #{activeIdx + 1}:
+                </span>
+                <button type="button" className={btnSmall} disabled={activeIdx === 0 || reorderingPhotos} onClick={() => movePhotoTo(activeIdx, 0)} title="Move selected photo to first position">
+                  <ChevronsLeft size={12} /> Move First
+                </button>
+                <button type="button" className={btnSmall} disabled={activeIdx === 0 || reorderingPhotos} onClick={() => movePhoto(activeIdx, -1)} title="Move left">
+                  <ChevronLeft size={12} /> Left
+                </button>
+                <button type="button" className={btnSmall} disabled={activeIdx === model.photos.length - 1 || reorderingPhotos} onClick={() => movePhoto(activeIdx, 1)} title="Move right">
+                  Right <ChevronRight size={12} />
+                </button>
+                <button type="button" className={btnSmall} disabled={activeIdx === model.photos.length - 1 || reorderingPhotos} onClick={() => movePhotoTo(activeIdx, model.photos.length - 1)} title="Move selected photo to last position">
+                  Move Last <ChevronsRight size={12} />
+                </button>
+                {activeIdx > 0 && (
+                  <button type="button" className={`${btnSmall} !border-orange-200 !bg-orange-50 !text-orange-700`} disabled={reorderingPhotos} onClick={() => movePhotoTo(activeIdx, 0)}>
+                    <Star size={11} /> Set as Primary
+                  </button>
+                )}
+                <label className="ml-auto inline-flex items-center gap-1 text-slate-600">
+                  <span>Position:</span>
+                  <select
+                    className="inp !h-7 !w-auto !bg-white !px-2 !text-[11px]"
+                    value={activeIdx}
+                    disabled={reorderingPhotos}
+                    onChange={(e) => movePhotoTo(activeIdx, Number(e.target.value))}
+                  >
+                    {model.photos.map((_, pos) => (
+                      <option key={pos} value={pos}>#{pos + 1}{pos === 0 ? ' (Primary)' : pos === model.photos.length - 1 ? ' (Last)' : ''}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
 
             <dl className="mt-6 grid grid-cols-1 gap-2.5 min-[380px]:grid-cols-2 sm:grid-cols-3 sm:gap-3">
               {[
@@ -734,11 +790,21 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
                 const canRemove = Boolean(model.photoMeta?.[idx]?.id || (!model.fromBackend && src && src !== '/yindu-arts-logo.png'))
                 const canReplace = Boolean(model.photoMeta?.[idx]?.id || !model.fromBackend)
                 return (
-                  <div key={`${src}-${idx}`} className="flex w-28 flex-col rounded-xl border border-slate-200 bg-slate-50 p-1.5">
+                  <div
+                    key={`${src}-${idx}`}
+                    draggable={model.photos.length > 1}
+                    onDragStart={() => setDragPhotoIdx(idx)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => {
+                      if (dragPhotoIdx >= 0 && dragPhotoIdx !== idx) movePhotoTo(dragPhotoIdx, idx)
+                      setDragPhotoIdx(-1)
+                    }}
+                    className={`flex w-36 flex-col rounded-xl border p-1.5 ${idx === 0 ? 'border-orange-400 bg-orange-50/40' : 'border-slate-200 bg-slate-50'}`}
+                  >
                     <div className="relative h-20 w-full overflow-hidden rounded-lg bg-white">
                       <img src={src} alt="" className="h-full w-full object-contain" />
-                      <span className="absolute bottom-1 left-1 rounded bg-slate-900/75 px-1.5 py-0.5 font-mono text-[9.5px] font-bold text-white">
-                        #{idx + 1}
+                      <span className={`absolute bottom-1 left-1 rounded px-1.5 py-0.5 font-mono text-[9.5px] font-bold text-white ${idx === 0 ? 'bg-orange-600' : 'bg-slate-900/75'}`}>
+                        {idx === 0 ? 'Primary #1' : `#${idx + 1}`}
                       </span>
                       {canRemove && (
                         <button
@@ -753,16 +819,13 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
                         </button>
                       )}
                     </div>
-                    <div className="mt-1.5 flex items-center justify-between gap-1">
-                      <button
-                        type="button"
-                        disabled={idx === 0 || reorderingPhotos}
-                        onClick={() => movePhoto(idx, -1)}
-                        title="Move earlier"
-                        className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-35"
-                      >
-                        <ChevronLeft size={12} />
-                      </button>
+                    <div className="mt-1.5 flex items-center justify-between gap-0.5">
+                      <button type="button" disabled={idx === 0 || reorderingPhotos} onClick={() => movePhotoTo(idx, 0)} title="Move to First" className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-35"><ChevronsLeft size={11} /></button>
+                      <button type="button" disabled={idx === 0 || reorderingPhotos} onClick={() => movePhoto(idx, -1)} title="Move left" className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-35"><ChevronLeft size={11} /></button>
+                      <button type="button" disabled={idx === model.photos.length - 1 || reorderingPhotos} onClick={() => movePhoto(idx, 1)} title="Move right" className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-35"><ChevronRight size={11} /></button>
+                      <button type="button" disabled={idx === model.photos.length - 1 || reorderingPhotos} onClick={() => movePhotoTo(idx, model.photos.length - 1)} title="Move to Last" className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-35"><ChevronsRight size={11} /></button>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between gap-1">
                       {canReplace && (
                         <button
                           type="button"
@@ -777,15 +840,11 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
                           {replacingPhotoIdx === idx ? <Loader2 size={10} className="animate-spin" /> : <RefreshCw size={10} />} Replace
                         </button>
                       )}
-                      <button
-                        type="button"
-                        disabled={idx === model.photos.length - 1 || reorderingPhotos}
-                        onClick={() => movePhoto(idx, 1)}
-                        title="Move later"
-                        className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 disabled:opacity-35"
-                      >
-                        <ChevronRight size={12} />
-                      </button>
+                      {idx > 0 && (
+                        <button type="button" disabled={reorderingPhotos} onClick={() => movePhotoTo(idx, 0)} title="Set as Primary Image" className="inline-flex h-6 items-center justify-center rounded border border-orange-200 bg-orange-50 px-1.5 text-[10px] font-semibold text-orange-700 hover:bg-orange-100">
+                          <Star size={10} />
+                        </button>
+                      )}
                     </div>
                   </div>
                 )

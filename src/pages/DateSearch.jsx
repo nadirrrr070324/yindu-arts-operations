@@ -3,6 +3,7 @@ import { CalendarRange, Columns3, Download, Eye, FileSpreadsheet, Loader2, Rotat
 import { apiDownloadExcelExport, apiFetchExcelRecords } from '../lib/api.js'
 import { exportRecordsToExcel, recognizedDateFields, recordDateValue } from '../lib/excel.js'
 import { fmtDate, useStore } from '../lib/store.jsx'
+import { AddColumnButton, DynamicCellInput, DynamicColumnManagerModal, ResizableTh, useModuleColumns } from '../components/DynamicColumns.jsx'
 import { RemarksPanel } from '../components/RemarksPanel.jsx'
 import { Badge, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
 
@@ -26,6 +27,9 @@ export default function DateSearch({ go, initialFilter }) {
   const [showAllCols, setShowAllCols] = useState(false)
   const [inspectRow, setInspectRow] = useState(null)
   const [exporting, setExporting] = useState(false)
+  const excelCols = useModuleColumns('excel_records')
+  const [colModalOpen, setColModalOpen] = useState(false)
+  const canEditExcel = can('excel:import') || can('orders:write')
 
   // Server-backed query state when backend is online
   const [serverState, setServerState] = useState({
@@ -288,6 +292,7 @@ export default function DateSearch({ go, initialFilter }) {
               <button type="button" className={btnSmall} onClick={() => preset('reset')}>
                 <RotateCcw size={12} /> Reset Filters
               </button>
+              {canEditExcel && <AddColumnButton count={excelCols.columns.length} onClick={() => setColModalOpen(true)} />}
             </div>
           </div>
 
@@ -502,6 +507,11 @@ export default function DateSearch({ go, initialFilter }) {
                         <th scope="col">Status</th>
                       </>
                     )}
+                    {!showAllCols && excelCols.columns.map((c) => (
+                      <ResizableTh key={c.key} colKey={c.key} width={excelCols.widthOf(c.key, 140)} onResize={canEditExcel ? excelCols.saveWidth : undefined}>
+                        {c.label}
+                      </ResizableTh>
+                    ))}
                     <th scope="col" className="!text-right">Action</th>
                   </tr>
                 </thead>
@@ -565,6 +575,23 @@ export default function DateSearch({ go, initialFilter }) {
                             </td>
                           </>
                         )}
+                        {!showAllCols && excelCols.columns.map((c) => (
+                          <td key={c.key}>
+                            <DynamicCellInput
+                              column={c}
+                              value={r.raw?.[c.key] ?? ''}
+                              disabled={!canEditExcel || !r.apiId}
+                              onSave={async (v) => {
+                                await excelCols.updateCell(r.apiId, c.key, v)
+                                setServerState((prev) => ({
+                                  ...prev,
+                                  items: prev.items.map((x) => (x.apiId === r.apiId ? { ...x, raw: { ...(x.raw || {}), [c.key]: v } } : x)),
+                                }))
+                              }}
+                              onUploadImage={excelCols.uploadImage}
+                            />
+                          </td>
+                        ))}
                         <td className="!text-right">
                           <div className="flex justify-end gap-1.5">
                             <button type="button" className={btnSmall} onClick={() => setInspectRow(r)}>
@@ -624,6 +651,15 @@ export default function DateSearch({ go, initialFilter }) {
           </div>
         )}
       </section>
+
+      <DynamicColumnManagerModal
+        open={colModalOpen}
+        title="Custom Columns · Excel Search & Export"
+        sub="Add unlimited independent custom columns to imported Excel records (included in exports)."
+        columns={excelCols.columns}
+        onSave={excelCols.saveColumns}
+        onClose={() => setColModalOpen(false)}
+      />
 
       {inspectRow && (
         <Modal

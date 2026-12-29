@@ -77,7 +77,7 @@ export function RemarksPanel({
       })
       if (res?.remark) {
         setItems((prev) => {
-          const next = [res.remark, ...prev]
+          const next = [...prev, res.remark]
           onCountChange?.(next.length)
           return next
         })

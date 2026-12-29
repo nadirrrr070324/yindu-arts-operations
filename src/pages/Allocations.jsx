@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, ArrowDownUp, Boxes, Check, Clock, Download, History, ImagePlus, Loader2, PackageCheck, Plus, Save, ShieldAlert, Sparkles, X } from 'lucide-react'
-import { apiDownloadAllocationsExport, apiFetchRemarksBatch, apiGetModelMaterials, apiSaveModelMaterials } from '../lib/api.js'
+import { apiDownloadAllocationsExport, apiDownloadMaterialsExport, apiFetchRemarksBatch, apiGetModelMaterials, apiSaveModelMaterials } from '../lib/api.js'
 import { filesToDataURLs } from '../lib/clip.js'
 import { CATEGORIES } from '../lib/seed.js'
 import { fmtDateTime, fmtINR, todayISO, useStore } from '../lib/store.jsx'
+import { AddColumnButton, DynamicCellInput, DynamicColumnManagerModal, ResizableTh, useModuleColumns } from '../components/DynamicColumns.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
 import { RemarksButton, RemarksModal } from '../components/RemarksPanel.jsx'
 import { Badge, EmptyState, Field, PageHeader, StatCard, avatarCls, btnGhost, btnPrimary, btnSmall, inputCls, statusTone } from '../components/ui.jsx'
@@ -76,7 +77,14 @@ export default function Allocations() {
   const [matRemarkCounts, setMatRemarkCounts] = useState({})
 
   const canManageStock = can('orders:write')
+  const canApprove = can('allocations:approve') || canManageStock
   const isOnline = backend?.status === 'online'
+  const matCols = useModuleColumns('materials')
+  const allocCols = useModuleColumns('allocations')
+  const movCols = useModuleColumns('material_movements')
+  const [matColModal, setMatColModal] = useState(false)
+  const [allocColModal, setAllocColModal] = useState(false)
+  const [movColModal, setMovColModal] = useState(false)
 
   useEffect(() => {
     if (isOnline) refreshMaterials()
@@ -637,6 +645,9 @@ export default function Allocations() {
                 ))}
               </div>
               <div className="flex items-center gap-2">
+                {canApprove && (
+                  <AddColumnButton count={allocCols.columns.length} onClick={() => setAllocColModal(true)} />
+                )}
                 {can('reports:export') && isOnline && (
                   <button type="button" className={btnSmall} onClick={() => apiDownloadAllocationsExport().catch((e) => showToast(e?.message || 'Export failed'))}>
                     <Download size={12} /> Export Excel
@@ -686,6 +697,25 @@ export default function Allocations() {
                             {a.status !== 'Pending' && (
                               <div className="mt-1 text-[11.5px] font-medium text-slate-600">
                                 Decided by {a.decidedByName} · {fmtDateTime(a.decidedAt)}
+                              </div>
+                            )}
+                            {allocCols.columns.length > 0 && (
+                              <div className="mt-2 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                                {allocCols.columns.map((c) => (
+                                  <div key={c.key} className="space-y-0.5">
+                                    <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500">{c.label}</span>
+                                    <DynamicCellInput
+                                      column={c}
+                                      value={a.extra_cols?.[c.key] ?? ''}
+                                      disabled={!canApprove}
+                                      onSave={async (v) => {
+                                        await allocCols.updateCell(a.apiId || a.id, c.key, v)
+                                        await refreshMaterials()
+                                      }}
+                                      onUploadImage={allocCols.uploadImage}
+                                    />
+                                  </div>
+                                ))}
                               </div>
                             )}
                           </div>
@@ -808,11 +838,21 @@ export default function Allocations() {
               <h2 className="font-display text-[20px] text-slate-900">Material Stock Inventory</h2>
               <p className="mt-0.5 text-[12px] text-slate-500">Live stock balances, pending requests, reorder thresholds, and availability status.</p>
             </div>
-            {canManageStock && (
-              <button type="button" className={btnPrimary} onClick={() => setNewMatOpen((v) => !v)}>
-                <Plus size={14} /> Add Material
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {can('reports:export') && isOnline && (
+                <button type="button" className={btnGhost} onClick={() => apiDownloadMaterialsExport().catch((e) => showToast(e?.message || 'Export failed'))}>
+                  <Download size={14} /> Export Excel
+                </button>
+              )}
+              {canManageStock && (
+                <AddColumnButton count={matCols.columns.length} onClick={() => setMatColModal(true)} />
+              )}
+              {canManageStock && (
+                <button type="button" className={btnPrimary} onClick={() => setNewMatOpen((v) => !v)}>
+                  <Plus size={14} /> Add Material
+                </button>
+              )}
+            </div>
           </div>
 
           {newMatOpen && canManageStock && (
@@ -893,6 +933,11 @@ export default function Allocations() {
                   <th scope="col">Reorder At</th>
                   <th scope="col">Unit Cost</th>
                   <th scope="col">Status</th>
+                  {matCols.columns.map((c) => (
+                    <ResizableTh key={c.key} colKey={c.key} width={matCols.widthOf(c.key, 140)} onResize={canManageStock ? matCols.saveWidth : undefined}>
+                      {c.label}
+                    </ResizableTh>
+                  ))}
                   <th scope="col" className="!text-right">Remarks / Action</th>
                 </tr>
               </thead>
@@ -907,6 +952,20 @@ export default function Allocations() {
                     <td className="font-mono text-slate-500 tabular-nums">{m.reorder_level} {m.unit}</td>
                     <td className="font-mono tabular-nums">{fmtINR(m.unit_cost)}</td>
                     <td><Badge tone={availTone(m.status)} dot>{m.status}</Badge></td>
+                    {matCols.columns.map((c) => (
+                      <td key={c.key}>
+                        <DynamicCellInput
+                          column={c}
+                          value={m.extra_cols?.[c.key] ?? ''}
+                          disabled={!canManageStock}
+                          onSave={async (v) => {
+                            await matCols.updateCell(m.id, c.key, v)
+                            await refreshMaterials()
+                          }}
+                          onUploadImage={matCols.uploadImage}
+                        />
+                      </td>
+                    ))}
                     <td className="!text-right">
                       <span className="inline-flex items-center gap-1.5">
                         <RemarksButton
@@ -937,9 +996,14 @@ export default function Allocations() {
 
       {sectionTab === 'movements' && (
         <section className="panel overflow-hidden">
-          <div className="px-5 pb-4 pt-5 sm:px-6">
-            <h2 className="font-display text-[20px] text-slate-900">Material Movement History ({materialMovements.length})</h2>
-            <p className="mt-0.5 text-[12px] text-slate-500">Complete audit ledger of opening stock, restocks, and owner-approved allocations.</p>
+          <div className="flex flex-wrap items-center justify-between gap-3 px-5 pb-4 pt-5 sm:px-6">
+            <div>
+              <h2 className="font-display text-[20px] text-slate-900">Material Movement History ({materialMovements.length})</h2>
+              <p className="mt-0.5 text-[12px] text-slate-500">Complete audit ledger of opening stock, restocks, and owner-approved allocations.</p>
+            </div>
+            {canManageStock && (
+              <AddColumnButton count={movCols.columns.length} onClick={() => setMovColModal(true)} />
+            )}
           </div>
           {materialMovements.length ? (
             <div className="table-wrapper" tabIndex={0}>
@@ -954,6 +1018,11 @@ export default function Allocations() {
                     <th scope="col">Ref / Model</th>
                     <th scope="col">By</th>
                     <th scope="col">Note</th>
+                    {movCols.columns.map((c) => (
+                      <ResizableTh key={c.key} colKey={c.key} width={movCols.widthOf(c.key, 140)} onResize={canManageStock ? movCols.saveWidth : undefined}>
+                        {c.label}
+                      </ResizableTh>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
@@ -969,6 +1038,20 @@ export default function Allocations() {
                       <td className="font-mono text-[11.5px] text-slate-600">{[mv.request_code, mv.model_no].filter(Boolean).join(' · ') || '—'}</td>
                       <td className="text-[12px] text-slate-700">{mv.actor_name || '—'}</td>
                       <td className="max-w-[220px] truncate text-[12px] text-slate-500">{mv.note || '—'}</td>
+                      {movCols.columns.map((c) => (
+                        <td key={c.key}>
+                          <DynamicCellInput
+                            column={c}
+                            value={mv.extra_cols?.[c.key] ?? ''}
+                            disabled={!canManageStock}
+                            onSave={async (v) => {
+                              await movCols.updateCell(mv.id, c.key, v)
+                              await refreshMaterials()
+                            }}
+                            onUploadImage={movCols.uploadImage}
+                          />
+                        </td>
+                      ))}
                     </tr>
                   ))}
                 </tbody>
@@ -979,6 +1062,31 @@ export default function Allocations() {
           )}
         </section>
       )}
+
+      <DynamicColumnManagerModal
+        open={matColModal}
+        title="Custom Columns · Material Management"
+        sub="Independent unlimited columns for Material Stock Inventory."
+        columns={matCols.columns}
+        onSave={matCols.saveColumns}
+        onClose={() => setMatColModal(false)}
+      />
+      <DynamicColumnManagerModal
+        open={allocColModal}
+        title="Custom Columns · Material Approval"
+        sub="Independent unlimited columns for Material Allocation Requests & Approvals."
+        columns={allocCols.columns}
+        onSave={allocCols.saveColumns}
+        onClose={() => setAllocColModal(false)}
+      />
+      <DynamicColumnManagerModal
+        open={movColModal}
+        title="Custom Columns · Material Movements"
+        sub="Independent unlimited columns for Material Movement History."
+        columns={movCols.columns}
+        onSave={movCols.saveColumns}
+        onClose={() => setMovColModal(false)}
+      />
 
       <RemarksModal
         open={Boolean(remarkTarget)}

@@ -46,10 +46,10 @@ export default function ExcelImport({ go }) {
   const [binCount, setBinCount] = useState(null)
   const [sheetRefreshToken, setSheetRefreshToken] = useState(0)
 
-  const canReadBin = can('recycle_bin:read')
+  const canReadBin = can('recycle_bin:read') || can('excel:import')
   useEffect(() => {
     if (backend?.status !== 'online' || !canReadBin) return
-    apiFetchRecycleBin({ status: 'deleted', limit: 1 })
+    apiFetchRecycleBin({ status: 'deleted', binScope: 'excel_manager', limit: 1 })
       .then((res) => setBinCount(res?.stats?.deleted_count ?? 0))
       .catch(() => {})
   }, [backend?.status, canReadBin])
@@ -357,7 +357,7 @@ export default function ExcelImport({ go }) {
         >
           <FileSpreadsheet size={14} /> Bulk Workbook &amp; Catalogue Import
         </button>
-        {can('recycle_bin:read') && (
+        {canReadBin && (
           <button
             type="button"
             role="tab"
@@ -367,7 +367,7 @@ export default function ExcelImport({ go }) {
               modeTab === 'recycle' ? 'bg-rose-600 text-white shadow-sm' : 'text-slate-600 hover:text-rose-700'
             }`}
           >
-            <Trash2 size={14} /> Recently Deleted (Recycle Bin)
+            <Trash2 size={14} /> Excel Manager Recycle Bin
             {binCount > 0 && (
               <span className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${modeTab === 'recycle' ? 'bg-white/25 text-white' : 'bg-rose-100 text-rose-700'}`}>
                 {binCount}
@@ -385,6 +385,8 @@ export default function ExcelImport({ go }) {
         />
       ) : modeTab === 'recycle' ? (
         <RecycleBinPanel
+          binScope="excel_manager"
+          title="Excel Manager Recycle Bin"
           onCountChange={setBinCount}
           onRestored={() => {
             setSheetRefreshToken((t) => t + 1)
